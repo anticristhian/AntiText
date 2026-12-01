@@ -1,0 +1,8 @@
+/target/
+/dist/
+Imagens para testes/
+user_dictionary.txt
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
