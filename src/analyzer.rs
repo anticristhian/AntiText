@@ -4,19 +4,26 @@ use std::time::Instant;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use anyhow::{Context, Result};
 use image::{Rgb, RgbImage};
-use imageproc::drawing::{draw_filled_circle_mut, draw_hollow_rect_mut, draw_text_mut};
+use imageproc::drawing::{
+    draw_filled_circle_mut, draw_hollow_rect_mut, draw_line_segment_mut, draw_text_mut,
+};
 use imageproc::rect::Rect;
 
-use crate::models::{AnalysisResult, BBox, SpellingError, TextRegion};
+use crate::models::{
+    AnalysisResult, BBox, SpellingError, TextRegion, expand_quad, point_in_quad, quad_dist,
+    quad_is_tilted, sub_quad,
+};
 use crate::ocr::PaddleOcrEngine;
-use crate::preprocess::{extract_zoom_crop, load_image_rgb};
+use crate::preprocess::{extract_zoom_quad_crop, load_image_rgb};
 use crate::spellcheck::PortugueseSpellChecker;
 
-fn locate_word_bbox(region: &TextRegion, span_start: usize, span_end: usize) -> (BBox, f32) {
-    let mut x1 = f32::INFINITY;
-    let mut y1 = f32::INFINITY;
-    let mut x2 = 0.0f32;
-    let mut y2 = 0.0f32;
+fn locate_word_quad(
+    region: &TextRegion,
+    span_start: usize,
+    span_end: usize,
+) -> ([(f32, f32); 4], BBox, f32) {
+    let mut first_quad: Option<[(f32, f32); 4]> = None;
+    let mut last_quad: Option<[(f32, f32); 4]> = None;
     let mut conf_sum = 0.0f32;
     let mut count = 0usize;
 
@@ -27,33 +34,28 @@ fn locate_word_bbox(region: &TextRegion, span_start: usize, span_end: usize) -> 
             let wb_len = (wb.char_end - wb.char_start).max(1) as f32;
             let f1 = (ov_start - wb.char_start) as f32 / wb_len;
             let f2 = (ov_end - wb.char_start) as f32 / wb_len;
-            let w = wb.bbox.width();
-            x1 = x1.min(wb.bbox.x1 + w * f1);
-            x2 = x2.max(wb.bbox.x1 + w * f2);
-            y1 = y1.min(wb.bbox.y1);
-            y2 = y2.max(wb.bbox.y2);
+            let slice = sub_quad(wb.quad, f1, f2);
+            if first_quad.is_none() {
+                first_quad = Some(slice);
+            }
+            last_quad = Some(slice);
             conf_sum += wb.confidence;
             count += 1;
         }
     }
 
-    if count > 0 {
-        return (BBox::new(x1, y1, x2, y2), conf_sum / count as f32);
+    if let (Some(fq), Some(lq)) = (first_quad, last_quad)
+        && count > 0
+    {
+        let quad = [fq[0], lq[1], lq[2], fq[3]];
+        return (quad, BBox::from_quad(&quad), conf_sum / count as f32);
     }
 
     let total = region.text.len().max(1) as f32;
     let f1 = (span_start as f32 / total).clamp(0.0, 1.0);
     let f2 = (span_end as f32 / total).clamp(f1, 1.0);
-    let w = region.bbox.width();
-    (
-        BBox::new(
-            region.bbox.x1 + w * f1,
-            region.bbox.y1,
-            region.bbox.x1 + w * f2,
-            region.bbox.y2,
-        ),
-        region.confidence,
-    )
+    let quad = sub_quad(region.quad, f1, f2);
+    (quad, BBox::from_quad(&quad), region.confidence)
 }
 
 pub struct ImageSpellAnalyzer {
@@ -84,7 +86,10 @@ impl ImageSpellAnalyzer {
         let (orig_w, orig_h) = rgb.dimensions();
 
         progress_cb(0.15, "Reconhecendo textos na imagem (alta precisão)...");
-        let regions = self.ocr.recognize(rgb)?;
+        let regions = self.ocr.recognize_with_scorer(
+            rgb,
+            Some(&|line| self.spellchecker.orientation_plausibility(line)),
+        )?;
 
         if regions.is_empty() {
             progress_cb(1.0, "Análise concluída.");
@@ -104,6 +109,7 @@ impl ImageSpellAnalyzer {
             region: &'a TextRegion,
             word: String,
             bbox: BBox,
+            quad: [(f32, f32); 4],
             conf: f32,
         }
 
@@ -114,15 +120,18 @@ impl ImageSpellAnalyzer {
             for (word, start, end) in self.spellchecker.extract_candidate_words(&region.text) {
                 total_words_checked += 1;
                 if !self.spellchecker.is_valid(&word) {
-                    let (w_bbox, w_conf) = locate_word_bbox(region, start, end);
+                    let (w_quad, w_bbox, w_conf) = locate_word_quad(region, start, end);
+                    let qw = quad_dist(w_quad[0], w_quad[1]);
+                    let qh = quad_dist(w_quad[0], w_quad[3]);
                     // Ignore tiny low-confidence decorative logo/icon fragments
-                    if w_conf < 0.72 && (w_bbox.height() < 16.0 || w_bbox.width() < 20.0) {
+                    if w_conf < 0.72 && (qw.min(qh) < 16.0 || qw.max(qh) < 20.0) {
                         continue;
                     }
                     candidates.push(Candidate {
                         region,
                         word,
                         bbox: w_bbox,
+                        quad: w_quad,
                         conf: w_conf,
                     });
                 }
@@ -145,7 +154,7 @@ impl ImageSpellAnalyzer {
             }
 
             let mut is_false_positive = false;
-            let crop = extract_zoom_crop(rgb, &cand.bbox, 72);
+            let crop = extract_zoom_quad_crop(rgb, &cand.quad, 72);
             if let Ok((reread, _)) = self.ocr.verify_crop(&crop)
                 && !reread.is_empty()
             {
@@ -166,6 +175,7 @@ impl ImageSpellAnalyzer {
                 index: 0,
                 word: cand.word,
                 bbox: cand.bbox,
+                quad: cand.quad,
                 line_text: cand.region.text.clone(),
                 suggestions,
                 confidence: cand.conf,
@@ -241,34 +251,99 @@ pub fn export_annotated_image(
         if err.ignored {
             continue;
         }
-        let pad = (err.bbox.height() * 0.14).clamp(3.0, 8.0);
-        let x1 = (err.bbox.x1 - pad).max(0.0).round() as i32;
-        let y1 = (err.bbox.y1 - pad).max(0.0).round() as i32;
-        let x2 = (err.bbox.x2 + pad).min(w as f32 - 1.0).round() as i32;
-        let y2 = (err.bbox.y2 + pad).min(h as f32 - 1.0).round() as i32;
-        let bw = (x2 - x1).max(8) as u32;
-        let bh = (y2 - y1).max(8) as u32;
+        let qw = quad_dist(err.quad[0], err.quad[1]);
+        let qh = quad_dist(err.quad[0], err.quad[3]);
+        let pad = (qw.min(qh) * 0.14).clamp(3.0, 8.0);
 
-        // Soft translucent red fill inside box
-        for py in y1..(y1 + bh as i32).min(h as i32) {
-            for px in x1..(x1 + bw as i32).min(w as i32) {
-                let p = canvas.get_pixel_mut(px as u32, py as u32);
-                p[0] = ((p[0] as f32 * 0.82) + 239.0 * 0.18).round() as u8;
-                p[1] = ((p[1] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
-                p[2] = ((p[2] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
+        let (bx, by) = if quad_is_tilted(&err.quad) {
+            let padded = expand_quad(err.quad, pad, pad);
+            let pbox = BBox::from_quad(&padded);
+            let px1 = (pbox.x1.floor() as i32).max(0);
+            let py1 = (pbox.y1.floor() as i32).max(0);
+            let px2 = (pbox.x2.ceil() as i32).min(w as i32 - 1);
+            let py2 = (pbox.y2.ceil() as i32).min(h as i32 - 1);
+
+            for py in py1..=py2 {
+                for px in px1..=px2 {
+                    if point_in_quad((px as f32 + 0.5, py as f32 + 0.5), &padded) {
+                        let p = canvas.get_pixel_mut(px as u32, py as u32);
+                        p[0] = ((p[0] as f32 * 0.82) + 239.0 * 0.18).round() as u8;
+                        p[1] = ((p[1] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
+                        p[2] = ((p[2] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
+                    }
+                }
             }
-        }
 
-        for s in 0..stroke_w {
-            let rx = (x1 - s).max(0);
-            let ry = (y1 - s).max(0);
-            let rw = (bw as i32 + 2 * s).min(w as i32 - rx).max(1) as u32;
-            let rh = (bh as i32 + 2 * s).min(h as i32 - ry).max(1) as u32;
-            draw_hollow_rect_mut(&mut canvas, Rect::at(rx, ry).of_size(rw, rh), red);
-        }
+            let cx = padded.iter().map(|p| p.0).sum::<f32>() * 0.25;
+            let cy = padded.iter().map(|p| p.1).sum::<f32>() * 0.25;
+            for e in 0..4 {
+                let a = padded[e];
+                let b = padded[(e + 1) % 4];
+                let ex = b.0 - a.0;
+                let ey = b.1 - a.1;
+                let elen = (ex * ex + ey * ey).sqrt().max(1e-6);
+                let mut nx = -ey / elen;
+                let mut ny = ex / elen;
+                let mid_x = (a.0 + b.0) * 0.5;
+                let mid_y = (a.1 + b.1) * 0.5;
+                if nx * (mid_x - cx) + ny * (mid_y - cy) < 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                for s in 0..stroke_w {
+                    let off = s as f32;
+                    draw_line_segment_mut(
+                        &mut canvas,
+                        (a.0 + nx * off, a.1 + ny * off),
+                        (b.0 + nx * off, b.1 + ny * off),
+                        red,
+                    );
+                }
+            }
 
-        let bx = (x1 - (badge_r as f32 * 0.35) as i32).max(badge_r + 2);
-        let by = (y1 - (badge_r as f32 * 0.55) as i32).max(badge_r + 2);
+            let top_pt = padded
+                .iter()
+                .copied()
+                .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))
+                .unwrap_or(padded[0]);
+            (
+                (top_pt.0.round() as i32 - (badge_r as f32 * 0.35) as i32)
+                    .clamp(badge_r + 2, (w as i32 - badge_r - 3).max(badge_r + 2)),
+                (top_pt.1.round() as i32 - (badge_r as f32 * 0.55) as i32)
+                    .clamp(badge_r + 2, (h as i32 - badge_r - 3).max(badge_r + 2)),
+            )
+        } else {
+            let x1 = (err.bbox.x1 - pad).max(0.0).round() as i32;
+            let y1 = (err.bbox.y1 - pad).max(0.0).round() as i32;
+            let x2 = (err.bbox.x2 + pad).min(w as f32 - 1.0).round() as i32;
+            let y2 = (err.bbox.y2 + pad).min(h as f32 - 1.0).round() as i32;
+            let bw = (x2 - x1).max(8) as u32;
+            let bh = (y2 - y1).max(8) as u32;
+
+            // Soft translucent red fill inside box
+            for py in y1..(y1 + bh as i32).min(h as i32) {
+                for px in x1..(x1 + bw as i32).min(w as i32) {
+                    let p = canvas.get_pixel_mut(px as u32, py as u32);
+                    p[0] = ((p[0] as f32 * 0.82) + 239.0 * 0.18).round() as u8;
+                    p[1] = ((p[1] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
+                    p[2] = ((p[2] as f32 * 0.82) + 68.0 * 0.18).round() as u8;
+                }
+            }
+
+            for s in 0..stroke_w {
+                let rx = (x1 - s).max(0);
+                let ry = (y1 - s).max(0);
+                let rw = (bw as i32 + 2 * s).min(w as i32 - rx).max(1) as u32;
+                let rh = (bh as i32 + 2 * s).min(h as i32 - ry).max(1) as u32;
+                draw_hollow_rect_mut(&mut canvas, Rect::at(rx, ry).of_size(rw, rh), red);
+            }
+
+            (
+                (x1 - (badge_r as f32 * 0.35) as i32).max(badge_r + 2),
+                (y1 - (badge_r as f32 * 0.55) as i32).max(badge_r + 2),
+            )
+        };
+
         draw_filled_circle_mut(&mut canvas, (bx, by), badge_r + 2, white);
         draw_filled_circle_mut(&mut canvas, (bx, by), badge_r, red);
 

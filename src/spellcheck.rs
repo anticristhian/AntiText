@@ -594,6 +594,67 @@ impl PortugueseSpellChecker {
         }
         damerau_or_ocr_close(&orig_word.to_lowercase(), &reread_word.to_lowercase())
     }
+
+    /// Score how plausible `line_text` is as upright Portuguese/measurement text versus upside-down OCR gibberish.
+    pub fn orientation_plausibility(&self, line_text: &str) -> f32 {
+        let has_skip_match = self.skip_patterns.iter().any(|re| re.is_match(line_text));
+        let cands = self.extract_candidate_words(line_text);
+
+        if cands.is_empty() {
+            if has_skip_match || line_text.chars().any(|c| c.is_ascii_digit()) {
+                return 0.45;
+            }
+            if line_text.chars().any(|c| c.is_alphabetic()) {
+                return 0.30;
+            }
+            return 0.0;
+        }
+
+        let mut valid = 0usize;
+        let mut near_pt = 0usize;
+        let mut invalid = 0usize;
+
+        for (word, _, _) in &cands {
+            if self.is_valid(word) {
+                valid += 1;
+            } else if self
+                .accent_index
+                .contains_key(&strip_accents(&word.to_lowercase()))
+            {
+                near_pt += 1;
+            } else {
+                invalid += 1;
+            }
+        }
+
+        let n = cands.len() as f32;
+        let mut score =
+            0.55 * (valid as f32 / n) + 0.30 * (near_pt as f32 / n) - 0.35 * (invalid as f32 / n);
+
+        let has_artifact = line_text.split_whitespace().any(|tok| {
+            let chars: Vec<char> = tok.chars().collect();
+            if chars.len() < 2 {
+                return false;
+            }
+            let alpha_trimmed = tok.trim_matches(|c: char| !c.is_alphabetic());
+            let mixed_case = chars
+                .windows(2)
+                .any(|w| w[0].is_lowercase() && w[1].is_uppercase())
+                && !alpha_trimmed.is_empty()
+                && !self.is_valid(alpha_trimmed);
+            let digit_in_word = chars.len() >= 4
+                && chars.iter().any(|c| c.is_ascii_digit())
+                && chars.iter().filter(|c| c.is_alphabetic()).count() >= 2
+                && !has_skip_match;
+            mixed_case || digit_in_word
+        });
+
+        if has_artifact {
+            score -= 0.15;
+        }
+
+        score
+    }
 }
 
 fn push_suggestion(

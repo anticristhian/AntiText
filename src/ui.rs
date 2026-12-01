@@ -10,7 +10,9 @@ use eframe::egui::{
 use image::{DynamicImage, RgbImage, RgbaImage};
 
 use crate::analyzer::{ImageSpellAnalyzer, export_annotated_image};
-use crate::models::{AnalysisResult, BBox, resolve_assets_dir};
+use crate::models::{
+    AnalysisResult, BBox, expand_quad, point_in_quad, quad_dist, quad_is_tilted, resolve_assets_dir,
+};
 use crate::preprocess::{load_image_rgb, normalize_dynamic_image};
 
 const SUPPORTED_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
@@ -618,142 +620,168 @@ impl AntiTextApp {
                         Color32::WHITE
                     };
 
-                    let card_resp = Frame::new()
-                        .fill(fill)
-                        .stroke(border)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                    let card_resp = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("error_card", err.index))
+                                .sense(Sense::click()),
+                            |ui| {
+                                Frame::new()
+                                    .fill(fill)
+                                    .stroke(border)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.style_mut().interaction.selectable_labels = false;
+                                        ui.set_width(ui.available_width());
 
-                            ui.horizontal(|ui| {
-                                // Number badge
-                                let (badge_rect, _) = ui.allocate_exact_size(
-                                    Vec2::splat(24.0),
-                                    Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    badge_rect.center(),
-                                    12.0,
-                                    Color32::from_rgb(220, 38, 38),
-                                );
-                                ui.painter().text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    err.index.to_string(),
-                                    FontId::proportional(12.5),
-                                    Color32::WHITE,
-                                );
+                                        ui.horizontal(|ui| {
+                                            // Number badge
+                                            let (badge_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(24.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                badge_rect.center(),
+                                                12.0,
+                                                Color32::from_rgb(220, 38, 38),
+                                            );
+                                            ui.painter().text(
+                                                badge_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                err.index.to_string(),
+                                                FontId::proportional(12.5),
+                                                Color32::WHITE,
+                                            );
 
-                                ui.label(
-                                    RichText::new(&err.word)
-                                        .size(15.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(185, 28, 28)),
-                                );
+                                            ui.label(
+                                                RichText::new(&err.word)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(185, 28, 28)),
+                                            );
 
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("+ Dicionário").size(11.5),
-                                            )
-                                            .fill(Color32::from_rgb(248, 250, 252)),
-                                        )
-                                        .on_hover_text(format!(
-                                            "Adicionar '{}' ao Meu Dicionário permanentemente",
-                                            err.word
-                                        ))
-                                        .clicked()
-                                    {
-                                        dict_word = Some(err.word.clone());
-                                    }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("+ Dicionário")
+                                                                    .size(11.5),
+                                                            )
+                                                            .fill(Color32::from_rgb(248, 250, 252)),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Adicionar '{}' ao Meu Dicionário permanentemente",
+                                                            err.word
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        dict_word = Some(err.word.clone());
+                                                    }
 
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new("Ignorar").size(11.5))
-                                                .fill(Color32::from_rgb(248, 250, 252)),
-                                        )
-                                        .on_hover_text("Ocultar este aviso nesta análise")
-                                        .clicked()
-                                    {
-                                        ignore_idx = Some(err.index);
-                                    }
-                                });
-                            });
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Ignorar").size(11.5),
+                                                            )
+                                                            .fill(Color32::from_rgb(248, 250, 252)),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Ocultar este aviso nesta análise",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ignore_idx = Some(err.index);
+                                                    }
+                                                },
+                                            );
+                                        });
 
-                            ui.add_space(4.0);
-                            let line_preview = if err.line_text.chars().count() > 90 {
-                                let truncated: String = err.line_text.chars().take(87).collect();
-                                format!("“{truncated}...”")
-                            } else {
-                                format!("“{}”", err.line_text.trim())
-                            };
-                            ui.label(
-                                RichText::new(line_preview)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(100, 116, 139)),
-                            );
-
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if err.suggestions.is_empty() {
-                                    ui.label(
-                                        RichText::new("Sem sugestão automática.")
-                                            .size(12.0)
-                                            .italics()
-                                            .color(Color32::from_rgb(148, 163, 184)),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("Sugestões:")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(Color32::from_rgb(71, 85, 105)),
-                                    );
-                                    for sug in err.suggestions.iter().take(4) {
-                                        let is_copied = self.copied_chip.as_ref().is_some_and(
-                                            |(idx, w, until)| {
-                                                *idx == err.index
-                                                    && w == sug
-                                                    && Instant::now() < *until
-                                            },
-                                        );
-                                        let label = if is_copied {
-                                            format!("✓ {sug}")
+                                        ui.add_space(4.0);
+                                        let line_preview = if err.line_text.chars().count() > 90 {
+                                            let truncated: String =
+                                                err.line_text.chars().take(87).collect();
+                                            format!("“{truncated}...”")
                                         } else {
-                                            sug.clone()
+                                            format!("“{}”", err.line_text.trim())
                                         };
-                                        let chip = egui::Button::new(
-                                            RichText::new(label)
+                                        ui.label(
+                                            RichText::new(line_preview)
                                                 .size(12.0)
-                                                .strong()
-                                                .color(Color32::from_rgb(22, 101, 52)),
-                                        )
-                                        .fill(Color32::from_rgb(236, 253, 245))
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            Color32::from_rgb(134, 239, 172),
-                                        ))
-                                        .corner_radius(CornerRadius::same(12));
-                                        if ui
-                                            .add(chip)
-                                            .on_hover_text(format!("Clique para copiar '{sug}'"))
-                                            .clicked()
-                                        {
-                                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                let _ = cb.set_text(sug.clone());
+                                                .color(Color32::from_rgb(100, 116, 139)),
+                                        );
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if err.suggestions.is_empty() {
+                                                ui.label(
+                                                    RichText::new("Sem sugestão automática.")
+                                                        .size(12.0)
+                                                        .italics()
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Sugestões:")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(71, 85, 105)),
+                                                );
+                                                for sug in err.suggestions.iter().take(4) {
+                                                    let is_copied =
+                                                        self.copied_chip.as_ref().is_some_and(
+                                                            |(idx, w, until)| {
+                                                                *idx == err.index
+                                                                    && w == sug
+                                                                    && Instant::now() < *until
+                                                            },
+                                                        );
+                                                    let label = if is_copied {
+                                                        format!("✓ {sug}")
+                                                    } else {
+                                                        sug.clone()
+                                                    };
+                                                    let chip = egui::Button::new(
+                                                        RichText::new(label)
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(22, 101, 52)),
+                                                    )
+                                                    .fill(Color32::from_rgb(236, 253, 245))
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        Color32::from_rgb(134, 239, 172),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(12));
+                                                    if ui
+                                                        .add(chip)
+                                                        .on_hover_text(format!(
+                                                            "Clique para copiar '{sug}'"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        if let Ok(mut cb) =
+                                                            arboard::Clipboard::new()
+                                                        {
+                                                            let _ = cb.set_text(sug.clone());
+                                                        }
+                                                        self.copied_chip = Some((
+                                                            err.index,
+                                                            sug.clone(),
+                                                            Instant::now()
+                                                                + std::time::Duration::from_millis(
+                                                                    1200,
+                                                                ),
+                                                        ));
+                                                    }
+                                                }
                                             }
-                                            self.copied_chip = Some((
-                                                err.index,
-                                                sug.clone(),
-                                                Instant::now() + std::time::Duration::from_millis(1200),
-                                            ));
-                                        }
-                                    }
-                                }
-                            });
-                        })
+                                        });
+                                    });
+                            },
+                        )
                         .response;
 
                     if self.scroll_to_error == Some(err.index) {
@@ -761,7 +789,7 @@ impl AntiTextApp {
                         self.scroll_to_error = None;
                     }
 
-                    if card_resp.interact(Sense::click()).clicked() {
+                    if card_resp.clicked() && ignore_idx.is_none() && dict_word.is_none() {
                         focus_target = Some((err.index, err.bbox));
                     }
                 }
@@ -770,10 +798,18 @@ impl AntiTextApp {
         if let Some(idx) = ignore_idx
             && let Some(res) = &mut self.result
         {
+            let mut ignored_word = None;
             for e in &mut res.errors {
                 if e.index == idx {
                     e.ignored = true;
+                    ignored_word = Some(e.word.clone());
                 }
+            }
+            if self.selected_error == Some(idx) {
+                self.selected_error = None;
+            }
+            if let Some(word) = ignored_word {
+                self.status_footer = format!("Aviso '{word}' ignorado nesta análise.");
             }
         }
 
@@ -786,6 +822,9 @@ impl AntiTextApp {
                 for e in &mut res.errors {
                     if e.word.to_lowercase() == target {
                         e.ignored = true;
+                        if self.selected_error == Some(e.index) {
+                            self.selected_error = None;
+                        }
                     }
                 }
             }
@@ -955,24 +994,40 @@ impl AntiTextApp {
                 if self.show_all_regions
                     && let Some(res) = &self.result
                 {
+                    let reg_fill = Color32::from_rgba_unmultiplied(37, 99, 235, 20);
+                    let reg_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(37, 99, 235, 190));
                     for reg in &res.regions {
-                        let r = Rect::from_min_max(
-                            Pos2::new(
-                                img_rect.left() + reg.bbox.x1 * self.zoom,
-                                img_rect.top() + reg.bbox.y1 * self.zoom,
-                            ),
-                            Pos2::new(
-                                img_rect.left() + reg.bbox.x2 * self.zoom,
-                                img_rect.top() + reg.bbox.y2 * self.zoom,
-                            ),
-                        );
-                        painter.rect(
-                            r,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(37, 99, 235, 20),
-                            Stroke::new(1.5, Color32::from_rgba_unmultiplied(37, 99, 235, 190)),
-                            StrokeKind::Outside,
-                        );
+                        if quad_is_tilted(&reg.quad) {
+                            let pts: Vec<Pos2> = reg
+                                .quad
+                                .iter()
+                                .map(|&(x, y)| {
+                                    Pos2::new(
+                                        img_rect.left() + x * self.zoom,
+                                        img_rect.top() + y * self.zoom,
+                                    )
+                                })
+                                .collect();
+                            painter.add(egui::Shape::convex_polygon(pts, reg_fill, reg_stroke));
+                        } else {
+                            let r = Rect::from_min_max(
+                                Pos2::new(
+                                    img_rect.left() + reg.bbox.x1 * self.zoom,
+                                    img_rect.top() + reg.bbox.y1 * self.zoom,
+                                ),
+                                Pos2::new(
+                                    img_rect.left() + reg.bbox.x2 * self.zoom,
+                                    img_rect.top() + reg.bbox.y2 * self.zoom,
+                                ),
+                            );
+                            painter.rect(
+                                r,
+                                CornerRadius::same(2),
+                                reg_fill,
+                                reg_stroke,
+                                StrokeKind::Outside,
+                            );
+                        }
                     }
                 }
 
@@ -986,22 +1041,9 @@ impl AntiTextApp {
 
                 if let Some(res) = &self.result {
                     for err in res.active_errors() {
-                        let pad = (err.bbox.height() * 0.14).clamp(3.0, 8.0);
-                        let x1 = (err.bbox.x1 - pad).max(0.0);
-                        let y1 = (err.bbox.y1 - pad).max(0.0);
-                        let x2 = (err.bbox.x2 + pad).min(img_size.x);
-                        let y2 = (err.bbox.y2 + pad).min(img_size.y);
-
-                        let screen_rect = Rect::from_min_max(
-                            Pos2::new(
-                                img_rect.left() + x1 * self.zoom,
-                                img_rect.top() + y1 * self.zoom,
-                            ),
-                            Pos2::new(
-                                img_rect.left() + x2 * self.zoom,
-                                img_rect.top() + y2 * self.zoom,
-                            ),
-                        );
+                        let qw = quad_dist(err.quad[0], err.quad[1]);
+                        let qh = quad_dist(err.quad[0], err.quad[3]);
+                        let pad = (qw.min(qh) * 0.14).clamp(3.0, 8.0);
 
                         let is_sel = self.selected_error == Some(err.index);
                         let (fill_a, stroke_w, stroke_c) = if is_sel {
@@ -1009,20 +1051,84 @@ impl AntiTextApp {
                         } else {
                             (38u8, 2.2, Color32::from_rgb(220, 38, 38))
                         };
-
-                        painter.rect(
-                            screen_rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(239, 68, 68, fill_a),
-                            Stroke::new(stroke_w, stroke_c),
-                            StrokeKind::Outside,
-                        );
-
+                        let fill_c = Color32::from_rgba_unmultiplied(239, 68, 68, fill_a);
+                        let stroke = Stroke::new(stroke_w, stroke_c);
                         let badge_r = 11.0f32;
-                        let badge_center = Pos2::new(
-                            (screen_rect.left() - badge_r * 0.35).max(avail.left() + badge_r),
-                            (screen_rect.top() - badge_r * 0.55).max(avail.top() + badge_r),
-                        );
+
+                        let (badge_center, box_hit) = if quad_is_tilted(&err.quad) {
+                            let padded = expand_quad(err.quad, pad, pad);
+                            let screen_quad = [
+                                (
+                                    img_rect.left() + padded[0].0.clamp(0.0, img_size.x) * self.zoom,
+                                    img_rect.top() + padded[0].1.clamp(0.0, img_size.y) * self.zoom,
+                                ),
+                                (
+                                    img_rect.left() + padded[1].0.clamp(0.0, img_size.x) * self.zoom,
+                                    img_rect.top() + padded[1].1.clamp(0.0, img_size.y) * self.zoom,
+                                ),
+                                (
+                                    img_rect.left() + padded[2].0.clamp(0.0, img_size.x) * self.zoom,
+                                    img_rect.top() + padded[2].1.clamp(0.0, img_size.y) * self.zoom,
+                                ),
+                                (
+                                    img_rect.left() + padded[3].0.clamp(0.0, img_size.x) * self.zoom,
+                                    img_rect.top() + padded[3].1.clamp(0.0, img_size.y) * self.zoom,
+                                ),
+                            ];
+                            let pts: Vec<Pos2> = screen_quad
+                                .iter()
+                                .map(|&(sx, sy)| Pos2::new(sx, sy))
+                                .collect();
+                            painter.add(egui::Shape::convex_polygon(pts, fill_c, stroke));
+
+                            let top_pt = screen_quad
+                                .iter()
+                                .copied()
+                                .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))
+                                .unwrap_or(screen_quad[0]);
+                            let bc = Pos2::new(
+                                (top_pt.0 - badge_r * 0.35).max(avail.left() + badge_r),
+                                (top_pt.1 - badge_r * 0.55).max(avail.top() + badge_r),
+                            );
+                            let hit = pointer_click_pos.is_some_and(|pos| {
+                                let hit_quad = expand_quad(screen_quad, 4.0, 4.0);
+                                point_in_quad((pos.x, pos.y), &hit_quad)
+                            });
+                            (bc, hit)
+                        } else {
+                            let x1 = (err.bbox.x1 - pad).max(0.0);
+                            let y1 = (err.bbox.y1 - pad).max(0.0);
+                            let x2 = (err.bbox.x2 + pad).min(img_size.x);
+                            let y2 = (err.bbox.y2 + pad).min(img_size.y);
+
+                            let screen_rect = Rect::from_min_max(
+                                Pos2::new(
+                                    img_rect.left() + x1 * self.zoom,
+                                    img_rect.top() + y1 * self.zoom,
+                                ),
+                                Pos2::new(
+                                    img_rect.left() + x2 * self.zoom,
+                                    img_rect.top() + y2 * self.zoom,
+                                ),
+                            );
+
+                            painter.rect(
+                                screen_rect,
+                                CornerRadius::same(3),
+                                fill_c,
+                                stroke,
+                                StrokeKind::Outside,
+                            );
+
+                            let bc = Pos2::new(
+                                (screen_rect.left() - badge_r * 0.35).max(avail.left() + badge_r),
+                                (screen_rect.top() - badge_r * 0.55).max(avail.top() + badge_r),
+                            );
+                            let hit = pointer_click_pos
+                                .is_some_and(|pos| screen_rect.expand(4.0).contains(pos));
+                            (bc, hit)
+                        };
+
                         painter.circle_filled(badge_center, badge_r + 1.5, Color32::WHITE);
                         painter.circle_filled(
                             badge_center,
@@ -1039,7 +1145,7 @@ impl AntiTextApp {
 
                         if let Some(pos) = pointer_click_pos {
                             let badge_hit = pos.distance(badge_center) <= badge_r + 4.0;
-                            if screen_rect.expand(4.0).contains(pos) || badge_hit {
+                            if box_hit || badge_hit {
                                 clicked_error = Some(err.index);
                             }
                         }
@@ -1213,4 +1319,168 @@ fn is_supported_image(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| SUPPORTED_EXTS.contains(&ext.to_lowercase().as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SpellingError;
+
+    fn find_text_center_in_shape(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) => {
+                if t.galley.text().contains(needle) {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                } else {
+                    None
+                }
+            }
+            egui::Shape::Vec(vec) => vec
+                .iter()
+                .find_map(|s| find_text_center_in_shape(s, needle)),
+            _ => None,
+        }
+    }
+
+    fn find_first_text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|cs| find_text_center_in_shape(&cs.shape, needle))
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        app: &mut AntiTextApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 600.0)));
+        input.events = events;
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.draw_errors_tab(ui));
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn click_at(ctx: &egui::Context, app: &mut AntiTextApp, pos: Pos2) {
+        let _ = run_frame(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_ignore_button_and_card_selection() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = AntiTextApp {
+            analyzer: None,
+            warmup_error: None,
+            rx,
+            tx,
+            current_rgb: None,
+            current_path: None,
+            current_label: String::new(),
+            texture: None,
+            result: Some(AnalysisResult {
+                image_width: 800,
+                image_height: 600,
+                regions: Vec::new(),
+                errors: vec![
+                    SpellingError {
+                        index: 1,
+                        word: "Dra".to_string(),
+                        bbox: BBox::new(100.0, 50.0, 180.0, 90.0),
+                        quad: [(100.0, 50.0), (180.0, 50.0), (180.0, 90.0), (100.0, 90.0)],
+                        line_text: "Dr Roberto & Dra Juliana".to_string(),
+                        suggestions: vec!["Dara".to_string()],
+                        confidence: 0.99,
+                        verified_zoom: true,
+                        ignored: false,
+                    },
+                    SpellingError {
+                        index: 2,
+                        word: "Promocao".to_string(),
+                        bbox: BBox::new(200.0, 200.0, 320.0, 240.0),
+                        quad: [
+                            (200.0, 200.0),
+                            (320.0, 200.0),
+                            (320.0, 240.0),
+                            (200.0, 240.0),
+                        ],
+                        line_text: "Promocao especial linha dois".to_string(),
+                        suggestions: vec!["Promoção".to_string()],
+                        confidence: 0.98,
+                        verified_zoom: true,
+                        ignored: false,
+                    },
+                ],
+                total_words_checked: 8,
+                elapsed_seconds: 0.5,
+                extracted_text: String::new(),
+            }),
+            analyzing: false,
+            progress_pct: 1.0,
+            progress_msg: String::new(),
+            status_footer: String::new(),
+            job_counter: 0,
+            pending_after_warmup: None,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            fit_requested: false,
+            selected_error: None,
+            scroll_to_error: None,
+            show_all_regions: false,
+            active_tab: RightTab::Errors,
+            copied_chip: None,
+            copied_all_until: None,
+            dict_modal_open: false,
+            dict_input: String::new(),
+            dict_changed: false,
+        };
+
+        let ctx = egui::Context::default();
+        let out = run_frame(&ctx, &mut app, Vec::new());
+
+        let ignore_pos =
+            find_first_text_center(&out, "Ignorar").expect("Ignorar button should be rendered");
+        click_at(&ctx, &mut app, ignore_pos);
+
+        let res = app.result.as_ref().unwrap();
+        assert!(res.errors[0].ignored, "First error should be ignored after clicking Ignorar");
+        assert!(!res.errors[1].ignored, "Second error should remain active");
+        assert_eq!(res.active_errors().len(), 1);
+        assert_eq!(app.selected_error, None);
+
+        // Render once more to locate the remaining card body, then click it to select Error #2.
+        let out2 = run_frame(&ctx, &mut app, Vec::new());
+        let card2_pos = find_first_text_center(&out2, "linha dois")
+            .expect("Second error line preview should be rendered");
+        click_at(&ctx, &mut app, card2_pos);
+
+        assert_eq!(app.selected_error, Some(2));
+    }
 }

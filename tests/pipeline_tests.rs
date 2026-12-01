@@ -192,3 +192,209 @@ fn test_05_accented_filename_and_export() {
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&out_path);
 }
+
+fn paste_non_white(canvas: &mut RgbImage, tile: &RgbImage, ox: u32, oy: u32) {
+    let (cw, ch) = canvas.dimensions();
+    for (x, y, px) in tile.enumerate_pixels() {
+        if px[0] < 250 || px[1] < 250 || px[2] < 250 {
+            let tx = ox + x;
+            let ty = oy + y;
+            if tx < cw && ty < ch {
+                canvas.put_pixel(tx, ty, *px);
+            }
+        }
+    }
+}
+
+fn render_rotated_line(text: &str, font_size: f32, bold: bool, angle_deg: f32) -> RgbImage {
+    let font = load_font(bold);
+    let tile_w = ((text.chars().count() as f32 * font_size * 0.65) + 120.0).ceil() as u32;
+    let tile_h = (font_size * 2.2 + 60.0).ceil() as u32;
+    let mut tile = RgbImage::from_pixel(tile_w, tile_h, Rgb([255, 255, 255]));
+    draw_text_mut(
+        &mut tile,
+        Rgb([20, 20, 20]),
+        50,
+        (tile_h as i32 - font_size as i32) / 2,
+        PxScale::from(font_size),
+        &font,
+        text,
+    );
+    imageproc::geometric_transformations::rotate_about_center_no_crop(
+        &tile,
+        angle_deg.to_radians(),
+        imageproc::geometric_transformations::Interpolation::Bilinear,
+        imageproc::geometric_transformations::Border::Constant(Rgb([255, 255, 255])),
+    )
+}
+
+#[test]
+fn test_06_vertical_text_both_directions() {
+    let mut canvas = RgbImage::from_pixel(1100, 900, Rgb([255, 255, 255]));
+    let font = load_font(true);
+    draw_text_mut(
+        &mut canvas,
+        Rgb([20, 20, 20]),
+        380,
+        40,
+        PxScale::from(44.0),
+        &font,
+        "1100 mm",
+    );
+
+    // 90° CCW (bottom-to-top vertical)
+    let v_ccw_mm = image::imageops::rotate270(&render_rgb_poster(&[("900 mm", 44.0, true)], 320, 140));
+    paste_non_white(&mut canvas, &v_ccw_mm, 880, 300);
+
+    let v_ccw_phrase = image::imageops::rotate270(&render_rgb_poster(
+        &[("Atenção: entrega grátis", 38.0, false)],
+        560,
+        140,
+    ));
+    paste_non_white(&mut canvas, &v_ccw_phrase, 120, 180);
+
+    // 90° CW (top-to-bottom vertical)
+    let v_cw_phrase = image::imageops::rotate90(&render_rgb_poster(
+        &[("Condições válidas hoje", 38.0, false)],
+        560,
+        140,
+    ));
+    paste_non_white(&mut canvas, &v_cw_phrase, 460, 180);
+
+    let res = shared_analyzer()
+        .analyze_rgb(&canvas, |_, _| {})
+        .expect("analyze failed");
+
+    let lower = res.extracted_text.to_lowercase();
+    assert!(
+        lower.contains("900"),
+        "Expected '900 mm' to be read cleanly, got:\n{}",
+        res.extracted_text
+    );
+    assert!(
+        !lower.contains("ww") && !lower.contains("006"),
+        "Did not expect upside-down misread of '900 mm', got:\n{}",
+        res.extracted_text
+    );
+    assert!(
+        lower.contains("entrega") && lower.contains("condições"),
+        "Expected both vertical phrases to be extracted, got:\n{}",
+        res.extracted_text
+    );
+    assert!(
+        res.errors.is_empty(),
+        "Expected 0 spelling errors on clean vertical text, got {:?}\nExtracted:\n{}",
+        res.errors,
+        res.extracted_text
+    );
+}
+
+#[test]
+fn test_07_vertical_text_with_spelling_errors() {
+    let mut canvas = RgbImage::from_pixel(900, 820, Rgb([255, 255, 255]));
+
+    // 90° CCW
+    let v_ccw = image::imageops::rotate270(&render_rgb_poster(
+        &[("Promocao imperdivel", 42.0, true)],
+        620,
+        140,
+    ));
+    paste_non_white(&mut canvas, &v_ccw, 120, 100);
+
+    // 90° CW
+    let v_cw = image::imageops::rotate90(&render_rgb_poster(
+        &[("Exceçao disponivel", 42.0, true)],
+        620,
+        140,
+    ));
+    paste_non_white(&mut canvas, &v_cw, 480, 100);
+
+    let res = shared_analyzer()
+        .analyze_rgb(&canvas, |_, _| {})
+        .expect("analyze failed");
+
+    let found: HashMap<String, _> = res
+        .errors
+        .iter()
+        .map(|e| (e.word.to_lowercase(), e))
+        .collect();
+
+    for (bad, good) in [
+        ("promocao", "promoção"),
+        ("imperdivel", "imperdível"),
+        ("exceçao", "exceção"),
+        ("disponivel", "disponível"),
+    ] {
+        let err = found.get(bad).unwrap_or_else(|| {
+            panic!(
+                "Expected vertical typo '{bad}' to be flagged. Got {:?}\nExtracted:\n{}",
+                found.keys().collect::<Vec<_>>(),
+                res.extracted_text
+            )
+        });
+        assert!(
+            err.suggestions.iter().any(|s| s.to_lowercase() == good),
+            "Expected '{good}' in suggestions for '{bad}', got {:?}",
+            err.suggestions
+        );
+        assert!(err.bbox.width() > 5.0 && err.bbox.height() > 5.0);
+    }
+}
+
+#[test]
+fn test_08_diagonal_and_upside_down_text() {
+    let mut canvas = RgbImage::from_pixel(1400, 1100, Rgb([255, 255, 255]));
+
+    let diag_err = render_rotated_line("PROMOCAO ESPECIAL", 40.0, true, 35.0);
+    paste_non_white(&mut canvas, &diag_err, 60, 40);
+
+    let diag_clean1 = render_rotated_line("Condições válidas", 38.0, false, -35.0);
+    paste_non_white(&mut canvas, &diag_clean1, 680, 40);
+
+    let diag_clean2 = render_rotated_line("Entrega grátis", 38.0, false, 45.0);
+    paste_non_white(&mut canvas, &diag_clean2, 80, 540);
+
+    let upside_down = image::imageops::rotate180(&render_rgb_poster(
+        &[("Voce nao pode perder", 40.0, false)],
+        640,
+        140,
+    ));
+    paste_non_white(&mut canvas, &upside_down, 650, 720);
+
+    let res = shared_analyzer()
+        .analyze_rgb(&canvas, |_, _| {})
+        .expect("analyze failed");
+
+    let found: HashMap<String, _> = res
+        .errors
+        .iter()
+        .map(|e| (e.word.to_lowercase(), e))
+        .collect();
+
+    for (bad, good) in [
+        ("promocao", "promoção"),
+        ("voce", "você"),
+        ("nao", "não"),
+    ] {
+        let err = found.get(bad).unwrap_or_else(|| {
+            panic!(
+                "Expected '{bad}' to be flagged. Got {:?}\nExtracted:\n{}",
+                found.keys().collect::<Vec<_>>(),
+                res.extracted_text
+            )
+        });
+        assert!(
+            err.suggestions.iter().any(|s| s.to_lowercase() == good),
+            "Expected '{good}' in suggestions for '{bad}', got {:?}",
+            err.suggestions
+        );
+    }
+
+    for clean_word in ["especial", "condições", "válidas", "entrega", "grátis"] {
+        assert!(
+            !found.contains_key(clean_word),
+            "Unexpected false positive for clean rotated word '{clean_word}': {:?}",
+            found.keys().collect::<Vec<_>>()
+        );
+    }
+}

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow};
-use image::{GrayImage, Luma, Rgb, RgbImage, imageops::FilterType};
+use image::{GrayImage, Luma, RgbImage, imageops::FilterType};
 use imageproc::contours::{BorderType, find_contours};
 use imageproc::geometry::min_area_rect;
 use imageproc::point::Point;
@@ -10,8 +10,8 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::models::{BBox, TextRegion, WordBox};
-use crate::preprocess::{map_box_to_original, prepare_for_ocr};
+use crate::models::{BBox, TextRegion, WordBox, point_in_quad, quad_dist, sub_quad};
+use crate::preprocess::{prepare_for_ocr, warp_quad_bilinear};
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -94,6 +94,15 @@ impl PaddleOcrEngine {
 
     /// Recognize all text lines and word bounding boxes in `orig` (original image coordinates).
     pub fn recognize(&self, orig: &RgbImage) -> Result<Vec<TextRegion>> {
+        self.recognize_with_scorer(orig, None)
+    }
+
+    /// Recognize all text lines using an optional language plausibility scorer for orientation disambiguation.
+    pub fn recognize_with_scorer(
+        &self,
+        orig: &RgbImage,
+        scorer: Option<&dyn Fn(&str) -> f32>,
+    ) -> Result<Vec<TextRegion>> {
         let (orig_w, orig_h) = orig.dimensions();
         let (padded, scale, pad) = prepare_for_ocr(orig, 1800, 2240, 32);
 
@@ -102,59 +111,234 @@ impl PaddleOcrEngine {
             return Ok(Vec::new());
         }
 
-        let mut crops = Vec::with_capacity(quads.len());
-        let mut orig_bboxes = Vec::with_capacity(quads.len());
-        let mut was_vertical = Vec::with_capacity(quads.len());
-
-        for q in &quads {
-            let (crop, vertical) = extract_quad_crop(&padded, q);
-            crops.push(crop);
-            was_vertical.push(vertical);
-            orig_bboxes.push(map_box_to_original(
-                q.bbox.x1,
-                q.bbox.y1,
-                q.bbox.x2,
-                q.bbox.y2,
-                scale,
-                pad,
-                orig_w,
-                orig_h,
-            ));
+        struct QuadMeta {
+            crop0: RgbImage,
+            is_tilted: bool,
+            is_near_square: bool,
+            aspect: f32,
+            tried: [bool; 4],
         }
 
-        self.classify_and_flip(&mut crops)?;
-        let decoded = self.recognize_crops(&crops)?;
+        struct CandEval {
+            quad_idx: usize,
+            shift: u8,
+            crop: RgbImage,
+            cls_p0: f32,
+            decoded: DecodedLine,
+        }
+
+        let mut metas = Vec::with_capacity(quads.len());
+        let mut cands: Vec<CandEval> = Vec::with_capacity(quads.len() * 2);
+
+        for (qi, q) in quads.iter().enumerate() {
+            let crop0 = warp_quad(&padded, &q.pts);
+            let (cw, ch) = crop0.dimensions();
+            let aspect = cw as f32 / ch.max(1) as f32;
+            let dx = q.pts[1].0 - q.pts[0].0;
+            let dy = q.pts[1].1 - q.pts[0].1;
+            let angle_deg = dy.atan2(dx).to_degrees();
+            let is_tilted = angle_deg.abs() > 12.0;
+            let is_near_square = aspect < 1.45;
+
+            let mut tried = [false; 4];
+            tried[0] = true;
+            cands.push(CandEval {
+                quad_idx: qi,
+                shift: 0,
+                crop: crop0.clone(),
+                cls_p0: 0.5,
+                decoded: DecodedLine::default(),
+            });
+
+            if is_tilted || is_near_square {
+                tried[2] = true;
+                cands.push(CandEval {
+                    quad_idx: qi,
+                    shift: 2,
+                    crop: image::imageops::rotate180(&crop0),
+                    cls_p0: 0.5,
+                    decoded: DecodedLine::default(),
+                });
+            }
+
+            if is_near_square {
+                tried[1] = true;
+                cands.push(CandEval {
+                    quad_idx: qi,
+                    shift: 1,
+                    crop: image::imageops::rotate270(&crop0),
+                    cls_p0: 0.5,
+                    decoded: DecodedLine::default(),
+                });
+                tried[3] = true;
+                cands.push(CandEval {
+                    quad_idx: qi,
+                    shift: 3,
+                    crop: image::imageops::rotate90(&crop0),
+                    cls_p0: 0.5,
+                    decoded: DecodedLine::default(),
+                });
+            }
+
+            metas.push(QuadMeta {
+                crop0,
+                is_tilted,
+                is_near_square,
+                aspect,
+                tried,
+            });
+        }
+
+        // Stage 1: classify initial candidates
+        let stage1_crops: Vec<RgbImage> = cands.iter().map(|c| c.crop.clone()).collect();
+        let stage1_p0s = self.classify_batch(&stage1_crops)?;
+        for (c, p0) in cands.iter_mut().zip(stage1_p0s) {
+            c.cls_p0 = p0;
+        }
+
+        // If any horizontal non-square crop had low upright confidence, also test 180° flip
+        let mut cls_flip_new = Vec::new();
+        for ci in 0..cands.len() {
+            let qi = cands[ci].quad_idx;
+            if cands[ci].shift == 0
+                && !metas[qi].is_tilted
+                && !metas[qi].is_near_square
+                && !metas[qi].tried[2]
+                && cands[ci].cls_p0 < 0.90
+            {
+                metas[qi].tried[2] = true;
+                cls_flip_new.push(CandEval {
+                    quad_idx: qi,
+                    shift: 2,
+                    crop: image::imageops::rotate180(&metas[qi].crop0),
+                    cls_p0: 0.5,
+                    decoded: DecodedLine::default(),
+                });
+            }
+        }
+        if !cls_flip_new.is_empty() {
+            let extra_crops: Vec<RgbImage> = cls_flip_new.iter().map(|c| c.crop.clone()).collect();
+            let extra_p0s = self.classify_batch(&extra_crops)?;
+            for (c, p0) in cls_flip_new.iter_mut().zip(extra_p0s) {
+                c.cls_p0 = p0;
+            }
+            cands.extend(cls_flip_new);
+        }
+
+        // Recognize all Stage 1 candidates
+        let rec_crops: Vec<RgbImage> = cands.iter().map(|c| c.crop.clone()).collect();
+        let rec_decoded = self.recognize_crops(&rec_crops)?;
+        for (c, dec) in cands.iter_mut().zip(rec_decoded) {
+            c.decoded = dec;
+        }
+
+        // Stage 2 rescue: if a horizontal non-square line still only tried Shift 0 and looks suspicious,
+        // evaluate 180° (and 90°/270° if aspect < 1.7)
+        let mut rescue = Vec::new();
+        for ci in 0..cands.len() {
+            if cands[ci].shift != 0 {
+                continue;
+            }
+            let qi = cands[ci].quad_idx;
+            let meta = &mut metas[qi];
+            if meta.is_tilted || meta.is_near_square || meta.tried[2] {
+                continue;
+            }
+            let dec = &cands[ci].decoded;
+            let low_plausibility = scorer.is_some_and(|s| s(&dec.text) < 0.0);
+            if dec.text.trim().is_empty() || dec.confidence < 0.88 || low_plausibility {
+                meta.tried[2] = true;
+                rescue.push(CandEval {
+                    quad_idx: qi,
+                    shift: 2,
+                    crop: image::imageops::rotate180(&meta.crop0),
+                    cls_p0: 0.5,
+                    decoded: DecodedLine::default(),
+                });
+                if meta.aspect < 1.7 {
+                    if !meta.tried[1] {
+                        meta.tried[1] = true;
+                        rescue.push(CandEval {
+                            quad_idx: qi,
+                            shift: 1,
+                            crop: image::imageops::rotate270(&meta.crop0),
+                            cls_p0: 0.5,
+                            decoded: DecodedLine::default(),
+                        });
+                    }
+                    if !meta.tried[3] {
+                        meta.tried[3] = true;
+                        rescue.push(CandEval {
+                            quad_idx: qi,
+                            shift: 3,
+                            crop: image::imageops::rotate90(&meta.crop0),
+                            cls_p0: 0.5,
+                            decoded: DecodedLine::default(),
+                        });
+                    }
+                }
+            }
+        }
+        if !rescue.is_empty() {
+            let r_crops: Vec<RgbImage> = rescue.iter().map(|c| c.crop.clone()).collect();
+            let r_p0s = self.classify_batch(&r_crops)?;
+            let r_dec = self.recognize_crops(&r_crops)?;
+            for ((c, p0), dec) in rescue.iter_mut().zip(r_p0s).zip(r_dec) {
+                c.cls_p0 = p0;
+                c.decoded = dec;
+            }
+            cands.extend(rescue);
+        }
+
+        // Pick best orientation candidate for each quad
+        let mut best_for_quad: Vec<Option<(f32, usize)>> = vec![None; quads.len()];
+        for (ci, cand) in cands.iter().enumerate() {
+            let dec = &cand.decoded;
+            let meta = &metas[cand.quad_idx];
+            let score = if dec.text.trim().is_empty() || dec.confidence < 0.35 {
+                -10.0
+            } else {
+                let plausibility = scorer.map_or(0.0, |s| s(&dec.text));
+                let horiz_prior = if !meta.is_tilted && !meta.is_near_square && cand.shift == 0 {
+                    0.20
+                } else {
+                    0.0
+                };
+                dec.confidence + 0.75 * cand.cls_p0 + plausibility + horiz_prior
+            };
+
+            let replace = match best_for_quad[cand.quad_idx] {
+                None => true,
+                Some((best_score, _)) => score > best_score,
+            };
+            if replace {
+                best_for_quad[cand.quad_idx] = Some((score, ci));
+            }
+        }
 
         let mut regions = Vec::new();
-        for (idx, item) in decoded.into_iter().enumerate() {
+        for (qi, best) in best_for_quad.into_iter().enumerate() {
+            let Some((_, ci)) = best else {
+                continue;
+            };
+            let cand = &cands[ci];
+            let item = &cand.decoded;
             if item.text.trim().is_empty() || item.confidence < 0.50 {
                 continue;
             }
-            let line_bbox = orig_bboxes[idx];
-            let vertical = was_vertical[idx];
+
+            let win_pts = shift_quad(quads[qi].pts, cand.shift);
+            let orig_quad = map_quad_to_original(&win_pts, scale, pad, orig_w, orig_h);
+            let line_bbox = BBox::from_quad(&orig_quad);
 
             let mut words = Vec::with_capacity(item.words.len());
-            for w in item.words {
-                let w_bbox = if vertical {
-                    let h = line_bbox.height();
-                    BBox::new(
-                        line_bbox.x1,
-                        line_bbox.y1 + h * w.frac_start,
-                        line_bbox.x2,
-                        line_bbox.y1 + h * w.frac_end,
-                    )
-                } else {
-                    let lw = line_bbox.width();
-                    BBox::new(
-                        line_bbox.x1 + lw * w.frac_start,
-                        line_bbox.y1,
-                        line_bbox.x1 + lw * w.frac_end,
-                        line_bbox.y2,
-                    )
-                };
+            for w in &item.words {
+                let w_quad = sub_quad(orig_quad, w.frac_start, w.frac_end);
+                let w_bbox = BBox::from_quad(&w_quad);
                 words.push(WordBox {
-                    text: w.text,
+                    text: w.text.clone(),
                     bbox: w_bbox,
+                    quad: w_quad,
                     confidence: w.confidence,
                     line_text: item.text.clone(),
                     char_start: w.char_start,
@@ -163,8 +347,9 @@ impl PaddleOcrEngine {
             }
 
             regions.push(TextRegion {
-                text: item.text,
+                text: item.text.clone(),
                 bbox: line_bbox,
+                quad: orig_quad,
                 confidence: item.confidence,
                 words,
             });
@@ -180,19 +365,32 @@ impl PaddleOcrEngine {
         Ok(regions)
     }
 
-    /// Re-read a zoomed-in word crop for 2nd-pass accent/glyph verification.
+    /// Re-read a zoomed-in upright word crop for 2nd-pass accent/glyph verification.
     pub fn verify_crop(&self, crop: &RgbImage) -> Result<(String, f32)> {
         let quads = self.detect_boxes(crop)?;
-        let mut strip_crops = if quads.is_empty() {
+        let strip_crops = if quads.is_empty() {
             vec![crop.clone()]
         } else {
             quads
                 .iter()
-                .map(|q| extract_quad_crop(crop, q).0)
+                .map(|q| {
+                    // Keep the quad oriented along (+1, 0) because extract_zoom_quad_crop already uprighted it.
+                    let mut best_pts = q.pts;
+                    let mut best_dx = f32::NEG_INFINITY;
+                    for shift in 0..4u8 {
+                        let s_pts = shift_quad(q.pts, shift);
+                        let len = quad_dist(s_pts[0], s_pts[1]).max(1e-6);
+                        let cos_x = (s_pts[1].0 - s_pts[0].0) / len;
+                        if cos_x > best_dx {
+                            best_dx = cos_x;
+                            best_pts = s_pts;
+                        }
+                    }
+                    warp_quad(crop, &best_pts)
+                })
                 .collect()
         };
 
-        self.classify_and_flip(&mut strip_crops)?;
         let decoded = self.recognize_crops(&strip_crops)?;
 
         let mut texts = Vec::new();
@@ -285,8 +483,8 @@ impl PaddleOcrEngine {
             let rect = min_area_rect(&contour.points);
             let ordered = order_quad_points(rect);
 
-            let w = dist(ordered[0], ordered[1]);
-            let h = dist(ordered[0], ordered[3]);
+            let w = quad_dist(ordered[0], ordered[1]);
+            let h = quad_dist(ordered[0], ordered[3]);
             if w.min(h) < 3.0 {
                 continue;
             }
@@ -298,30 +496,20 @@ impl PaddleOcrEngine {
 
             let unclipped = unclip_rect(&ordered, 1.6);
             let mut scaled_pts = [(0.0f32, 0.0f32); 4];
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = 0.0f32;
-            let mut max_y = 0.0f32;
-
             for (i, (px, py)) in unclipped.iter().enumerate() {
-                let ox = (*px * sx).clamp(0.0, pw as f32);
-                let oy = (*py * sy).clamp(0.0, ph as f32);
-                scaled_pts[i] = (ox, oy);
-                min_x = min_x.min(ox);
-                min_y = min_y.min(oy);
-                max_x = max_x.max(ox);
-                max_y = max_y.max(oy);
+                scaled_pts[i] = ((*px * sx).clamp(0.0, pw as f32), (*py * sy).clamp(0.0, ph as f32));
             }
+            let scaled_pts = canonicalize_quad(scaled_pts);
 
-            let rw = dist(scaled_pts[0], scaled_pts[1]);
-            let rh = dist(scaled_pts[0], scaled_pts[3]);
+            let rw = quad_dist(scaled_pts[0], scaled_pts[1]);
+            let rh = quad_dist(scaled_pts[0], scaled_pts[3]);
             if rw < 4.0 || rh < 4.0 {
                 continue;
             }
 
             quads.push(Quad {
                 pts: scaled_pts,
-                bbox: BBox::new(min_x, min_y, max_x, max_y),
+                bbox: BBox::from_quad(&scaled_pts),
             });
         }
 
@@ -335,13 +523,14 @@ impl PaddleOcrEngine {
         Ok(quads)
     }
 
-    fn classify_and_flip(&self, crops: &mut [RgbImage]) -> Result<()> {
+    fn classify_batch(&self, crops: &[RgbImage]) -> Result<Vec<f32>> {
         if crops.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         const CLS_H: u32 = 48;
         const CLS_W: u32 = 192;
         let plane = (CLS_H * CLS_W) as usize;
+        let mut p0_scores = Vec::with_capacity(crops.len());
 
         for chunk_start in (0..crops.len()).step_by(6) {
             let chunk_end = (chunk_start + 6).min(crops.len());
@@ -377,16 +566,20 @@ impl PaddleOcrEngine {
             let outputs = session.run(ort::inputs![tensor])?;
             let (_shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
 
-            for (bi, crop) in crops[chunk_start..chunk_end].iter_mut().enumerate() {
-                let p0 = probs.get(bi * 2).copied().unwrap_or(1.0);
-                let p1 = probs.get(bi * 2 + 1).copied().unwrap_or(0.0);
-                if p1 > p0 && p1 >= 0.9 {
-                    *crop = image::imageops::rotate180(crop);
-                }
+            for bi in 0..batch_n {
+                let p0 = probs.get(bi * 2).copied().unwrap_or(0.5);
+                let p1 = probs.get(bi * 2 + 1).copied().unwrap_or(0.5);
+                let sum = p0 + p1;
+                let norm_p0 = if sum > 1e-6 && p0 >= 0.0 && p1 >= 0.0 {
+                    (p0 / sum).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                p0_scores.push(norm_p0);
             }
         }
 
-        Ok(())
+        Ok(p0_scores)
     }
 
     fn recognize_crops(&self, crops: &[RgbImage]) -> Result<Vec<DecodedLine>> {
@@ -614,26 +807,73 @@ fn ctc_decode(
     }
 }
 
-fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+/// Sort 4 rectangle corners clockwise around their centroid, then canonically orient `q[0] -> q[1]`
+/// along the long edge (left-to-right when roughly horizontal, bottom-to-top when roughly vertical).
+fn canonicalize_quad(pts: [(f32, f32); 4]) -> [(f32, f32); 4] {
+    let cx = (pts[0].0 + pts[1].0 + pts[2].0 + pts[3].0) * 0.25;
+    let cy = (pts[0].1 + pts[1].1 + pts[2].1 + pts[3].1) * 0.25;
+
+    let mut cw = pts;
+    cw.sort_by(|a, b| {
+        let ang_a = (a.1 - cy).atan2(a.0 - cx);
+        let ang_b = (b.1 - cy).atan2(b.0 - cx);
+        ang_a.total_cmp(&ang_b)
+    });
+
+    let d01 = quad_dist(cw[0], cw[1]);
+    let d12 = quad_dist(cw[1], cw[2]);
+    let d23 = quad_dist(cw[2], cw[3]);
+    let d30 = quad_dist(cw[3], cw[0]);
+    let pair_a = (d01 + d23) * 0.5;
+    let pair_b = (d12 + d30) * 0.5;
+
+    let (s0, s1) = if pair_a >= pair_b { (0, 2) } else { (1, 3) };
+    let dx = cw[(s0 + 1) % 4].0 - cw[s0].0;
+    let dy = cw[(s0 + 1) % 4].1 - cw[s0].1;
+    let prefer_s0 = if dx.abs() >= dy.abs() {
+        dx >= 0.0
+    } else {
+        dy < 0.0
+    };
+    let start = if prefer_s0 { s0 } else { s1 };
+    shift_quad(cw, start as u8)
 }
 
-/// Order 4 arbitrary rectangle corners into `[tl, tr, br, bl]` matching PaddleOCR's `order_points_clockwise`.
 fn order_quad_points(pts: [Point<i32>; 4]) -> [(f32, f32); 4] {
-    let mut fpts: Vec<(f32, f32)> = pts.iter().map(|p| (p.x as f32, p.y as f32)).collect();
-    fpts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    canonicalize_quad([
+        (pts[0].x as f32, pts[0].y as f32),
+        (pts[1].x as f32, pts[1].y as f32),
+        (pts[2].x as f32, pts[2].y as f32),
+        (pts[3].x as f32, pts[3].y as f32),
+    ])
+}
 
-    let (tl, bl) = if fpts[0].1 <= fpts[1].1 {
-        (fpts[0], fpts[1])
-    } else {
-        (fpts[1], fpts[0])
-    };
-    let (tr, br) = if fpts[2].1 <= fpts[3].1 {
-        (fpts[2], fpts[3])
-    } else {
-        (fpts[3], fpts[2])
-    };
-    [tl, tr, br, bl]
+fn shift_quad(pts: [(f32, f32); 4], shift: u8) -> [(f32, f32); 4] {
+    match shift % 4 {
+        0 => pts,
+        1 => [pts[1], pts[2], pts[3], pts[0]],
+        2 => [pts[2], pts[3], pts[0], pts[1]],
+        _ => [pts[3], pts[0], pts[1], pts[2]],
+    }
+}
+
+fn map_quad_to_original(
+    pts: &[(f32, f32); 4],
+    scale: f32,
+    pad: u32,
+    orig_w: u32,
+    orig_h: u32,
+) -> [(f32, f32); 4] {
+    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+    let pf = pad as f32;
+    let max_w = orig_w as f32;
+    let max_h = orig_h as f32;
+    [
+        (((pts[0].0 - pf) * inv).clamp(0.0, max_w), ((pts[0].1 - pf) * inv).clamp(0.0, max_h)),
+        (((pts[1].0 - pf) * inv).clamp(0.0, max_w), ((pts[1].1 - pf) * inv).clamp(0.0, max_h)),
+        (((pts[2].0 - pf) * inv).clamp(0.0, max_w), ((pts[2].1 - pf) * inv).clamp(0.0, max_h)),
+        (((pts[3].0 - pf) * inv).clamp(0.0, max_w), ((pts[3].1 - pf) * inv).clamp(0.0, max_h)),
+    ]
 }
 
 fn box_score_fast(pred: &[f32], w: u32, h: u32, quad: &[(f32, f32); 4]) -> f32 {
@@ -646,21 +886,37 @@ fn box_score_fast(pred: &[f32], w: u32, h: u32, quad: &[(f32, f32); 4]) -> f32 {
         return 0.0;
     }
 
-    let mut sum = 0.0f32;
-    let mut count = 0u32;
+    let mut sum_in = 0.0f32;
+    let mut count_in = 0u32;
+    let mut sum_all = 0.0f32;
+    let mut count_all = 0u32;
+
     for y in ymin..=ymax {
         let row = (y * w) as usize;
+        let py = y as f32 + 0.5;
         for x in xmin..=xmax {
-            sum += pred[row + x as usize];
-            count += 1;
+            let v = pred[row + x as usize];
+            sum_all += v;
+            count_all += 1;
+            if point_in_quad((x as f32 + 0.5, py), quad) {
+                sum_in += v;
+                count_in += 1;
+            }
         }
     }
-    if count == 0 { 0.0 } else { sum / count as f32 }
+
+    if count_in > 0 {
+        sum_in / count_in as f32
+    } else if count_all > 0 {
+        sum_all / count_all as f32
+    } else {
+        0.0
+    }
 }
 
 fn unclip_rect(quad: &[(f32, f32); 4], unclip_ratio: f32) -> [(f32, f32); 4] {
-    let w = dist(quad[0], quad[1]).max(1e-6);
-    let h = dist(quad[0], quad[3]).max(1e-6);
+    let w = quad_dist(quad[0], quad[1]).max(1e-6);
+    let h = quad_dist(quad[0], quad[3]).max(1e-6);
     let area = w * h;
     let perim = 2.0 * (w + h);
     let d = (area * unclip_ratio) / perim;
@@ -678,62 +934,14 @@ fn unclip_rect(quad: &[(f32, f32); 4], unclip_ratio: f32) -> [(f32, f32); 4] {
     ]
 }
 
-/// Bilinearly warp an oriented quad into an upright horizontal strip, rotating 90° CCW if tall/vertical.
-fn extract_quad_crop(src: &RgbImage, q: &Quad) -> (RgbImage, bool) {
-    let [tl, tr, br, bl] = q.pts;
-    let crop_w = dist(tl, tr).max(dist(bl, br)).round().max(1.0) as u32;
-    let crop_h = dist(tl, bl).max(dist(tr, br)).round().max(1.0) as u32;
-
-    let (sw, sh) = src.dimensions();
-    let max_x = (sw - 1) as f32;
-    let max_y = (sh - 1) as f32;
-    let mut out = RgbImage::new(crop_w, crop_h);
-
-    for cy in 0..crop_h {
-        let v = if crop_h > 1 {
-            cy as f32 / (crop_h - 1) as f32
-        } else {
-            0.0
-        };
-        let lx = tl.0 + (bl.0 - tl.0) * v;
-        let ly = tl.1 + (bl.1 - tl.1) * v;
-        let rx = tr.0 + (br.0 - tr.0) * v;
-        let ry = tr.1 + (br.1 - tr.1) * v;
-
-        for cx in 0..crop_w {
-            let u = if crop_w > 1 {
-                cx as f32 / (crop_w - 1) as f32
-            } else {
-                0.0
-            };
-            let sx = (lx + (rx - lx) * u).clamp(0.0, max_x);
-            let sy = (ly + (ry - ly) * u).clamp(0.0, max_y);
-
-            let x0 = sx.floor() as u32;
-            let y0 = sy.floor() as u32;
-            let x1 = (x0 + 1).min(sw - 1);
-            let y1 = (y0 + 1).min(sh - 1);
-            let fx = sx - x0 as f32;
-            let fy = sy - y0 as f32;
-
-            let p00 = src.get_pixel(x0, y0).0;
-            let p10 = src.get_pixel(x1, y0).0;
-            let p01 = src.get_pixel(x0, y1).0;
-            let p11 = src.get_pixel(x1, y1).0;
-
-            let mut rgb = [0u8; 3];
-            for c in 0..3 {
-                let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
-                let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
-                rgb[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-            out.put_pixel(cx, cy, Rgb(rgb));
-        }
-    }
-
-    if crop_h as f32 / crop_w.max(1) as f32 >= 1.5 {
-        (image::imageops::rotate270(&out), true)
-    } else {
-        (out, false)
-    }
+fn warp_quad(src: &RgbImage, pts: &[(f32, f32); 4]) -> RgbImage {
+    let crop_w = quad_dist(pts[0], pts[1])
+        .max(quad_dist(pts[3], pts[2]))
+        .round()
+        .max(1.0) as u32;
+    let crop_h = quad_dist(pts[0], pts[3])
+        .max(quad_dist(pts[1], pts[2]))
+        .round()
+        .max(1.0) as u32;
+    warp_quad_bilinear(src, pts, crop_w, crop_h)
 }

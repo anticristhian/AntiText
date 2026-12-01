@@ -6,12 +6,12 @@
 
 Escolha uma das opções abaixo para baixar direto:
 
-1. **Instalador padrão para Windows (recomendado):** [**Baixar AntiText-Setup-1.0.0.exe**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-Setup-1.0.0.exe)
+1. **Instalador padrão para Windows (recomendado):** [**Baixar AntiText-Setup-1.0.1.exe**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-Setup-1.0.1.exe)
    - Execute o instalador e siga o assistente em português.
    - Cria atalho no Menu Iniciar e (opcionalmente) na Área de Trabalho.
    - Adiciona a opção **"Revisar ortografia com AntiText"** ao menu de contexto (botão direito) de imagens no Explorador de Arquivos do Windows.
    - Inclui desinstalador padrão em *Configurações > Aplicativos*.
-2. **Versão Portátil (sem instalação):** [**Baixar AntiText-1.0.0-Windows-x64-Portable.zip**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-1.0.0-Windows-x64-Portable.zip)
+2. **Versão Portátil (sem instalação):** [**Baixar AntiText-1.0.1-Windows-x64-Portable.zip**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-1.0.1-Windows-x64-Portable.zip)
    - Extraia em qualquer pasta e abra `AntiText.exe`.
 
 *(Você também pode acessar a página [**Releases**](https://github.com/anticristhian/AntiText/releases) no menu lateral direito do repositório e rolar até a seção **Assets** da versão mais recente.)*
@@ -20,7 +20,7 @@ Escolha uma das opções abaixo para baixar direto:
 
 ## Recursos
 
-- **Reconhecimento de texto de alta precisão (`PP-OCRv6` + `latin_PP-OCRv5`):** lê cartazes, banners, artes gráficas, prints, PNGs transparentes (texto claro ou escuro) e textos verticais.
+- **Reconhecimento de texto de alta precisão (`PP-OCRv6` + `latin_PP-OCRv5`):** lê cartazes, banners, artes gráficas, prints, PNGs transparentes (texto claro ou escuro) e textos verticais, diagonais, invertidos ou em qualquer orientação.
 - **Corretor ortográfico estrito em Português (`pt-BR`):** baseado no dicionário oficial LibreOffice **VERO**, com sugestões instantâneas de acentuação e ortografia.
 - **Zero falsos positivos por ruído:** recheca palavras suspeitas em recorte ampliado (2ª passada) e ignora automaticamente URLs, e-mails, `@perfis`, `#hashtags`, preços (`R$`), medidas (`500ml`, `100x200mm`), siglas técnicas e códigos.
 - **Interface amigável:**

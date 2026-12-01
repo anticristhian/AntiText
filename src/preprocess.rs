@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, Rgb, RgbImage, imageops::FilterType};
 
-use crate::models::BBox;
+use crate::models::{BBox, expand_quad, quad_dist};
 
 /// Convert any loaded `DynamicImage` to an opaque `RgbImage`, compositing transparent
 /// images over dark gray (if light text) or white (if dark text) so lettering never vanishes.
@@ -133,6 +133,113 @@ pub fn map_box_to_original(
     BBox::new(ox1, oy1, ox2, oy2)
 }
 
+fn replicate_border(img: &RgbImage, border: u32) -> RgbImage {
+    if border == 0 {
+        return img.clone();
+    }
+    let (uw, uh) = img.dimensions();
+    if uw == 0 || uh == 0 {
+        return img.clone();
+    }
+    let mut padded = RgbImage::new(uw + 2 * border, uh + 2 * border);
+    for y in 0..uh + 2 * border {
+        let sy = y.saturating_sub(border).min(uh - 1);
+        for x in 0..uw + 2 * border {
+            let sx = x.saturating_sub(border).min(uw - 1);
+            padded.put_pixel(x, y, *img.get_pixel(sx, sy));
+        }
+    }
+    padded
+}
+
+/// Bilinearly warp an oriented quad `[tl, tr, br, bl]` into an upright `(out_w, out_h)` RGB image.
+pub fn warp_quad_bilinear(
+    src: &RgbImage,
+    pts: &[(f32, f32); 4],
+    out_w: u32,
+    out_h: u32,
+) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || out_w == 0 || out_h == 0 {
+        return RgbImage::new(out_w.max(1), out_h.max(1));
+    }
+    let [tl, tr, br, bl] = *pts;
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    let mut out = RgbImage::new(out_w, out_h);
+
+    for cy in 0..out_h {
+        let v = if out_h > 1 {
+            cy as f32 / (out_h - 1) as f32
+        } else {
+            0.0
+        };
+        let lx = tl.0 + (bl.0 - tl.0) * v;
+        let ly = tl.1 + (bl.1 - tl.1) * v;
+        let rx = tr.0 + (br.0 - tr.0) * v;
+        let ry = tr.1 + (br.1 - tr.1) * v;
+
+        for cx in 0..out_w {
+            let u = if out_w > 1 {
+                cx as f32 / (out_w - 1) as f32
+            } else {
+                0.0
+            };
+            let sx = (lx + (rx - lx) * u).clamp(0.0, max_x);
+            let sy = (ly + (ry - ly) * u).clamp(0.0, max_y);
+
+            let x0 = sx.floor() as u32;
+            let y0 = sy.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+
+            let p00 = src.get_pixel(x0, y0).0;
+            let p10 = src.get_pixel(x1, y0).0;
+            let p01 = src.get_pixel(x0, y1).0;
+            let p11 = src.get_pixel(x1, y1).0;
+
+            let mut rgb = [0u8; 3];
+            for c in 0..3 {
+                let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                rgb[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(cx, cy, Rgb(rgb));
+        }
+    }
+
+    out
+}
+
+/// Extract a zoomed upright horizontal crop around an oriented word quad for 2nd-pass OCR verification.
+pub fn extract_zoom_quad_crop(
+    orig: &RgbImage,
+    quad: &[(f32, f32); 4],
+    target_height: u32,
+) -> RgbImage {
+    let qw = quad_dist(quad[0], quad[1]).max(1.0);
+    let qh = quad_dist(quad[0], quad[3]).max(1.0);
+
+    let pad_v = (qh * 0.45).max(8.0);
+    let pad_u = (qh * 0.6).max(qw * 0.15).max(12.0);
+    let expanded = expand_quad(*quad, pad_u, pad_v);
+
+    let exp_w = quad_dist(expanded[0], expanded[1]).max(1.0);
+    let exp_h = quad_dist(expanded[0], expanded[3]).max(1.0);
+    let scale = if qh < target_height as f32 {
+        (target_height as f32 / qh).min(4.0)
+    } else {
+        1.0
+    };
+
+    let out_w = ((exp_w * scale).round() as u32).max(1);
+    let out_h = ((exp_h * scale).round() as u32).max(1);
+    let warped = warp_quad_bilinear(orig, &expanded, out_w, out_h);
+    replicate_border(&warped, 16)
+}
+
 /// Extract a zoomed crop around a suspect word with context padding for 2nd-pass OCR verification.
 pub fn extract_zoom_crop(orig: &RgbImage, bbox: &BBox, target_height: u32) -> RgbImage {
     let (orig_w, orig_h) = orig.dimensions();
@@ -162,15 +269,5 @@ pub fn extract_zoom_crop(orig: &RgbImage, bbox: &BBox, target_height: u32) -> Rg
         crop
     };
 
-    let border = 16u32;
-    let (uw, uh) = upscaled.dimensions();
-    let mut padded = RgbImage::new(uw + 2 * border, uh + 2 * border);
-    for y in 0..uh + 2 * border {
-        let sy = y.saturating_sub(border).min(uh - 1);
-        for x in 0..uw + 2 * border {
-            let sx = x.saturating_sub(border).min(uw - 1);
-            padded.put_pixel(x, y, *upscaled.get_pixel(sx, sy));
-        }
-    }
-    padded
+    replicate_border(&upscaled, 16)
 }

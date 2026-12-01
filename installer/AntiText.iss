@@ -1,5 +1,5 @@
 #define MyAppName "AntiText"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "AntiText"
 #define MyAppURL "https://github.com/anticristhian/AntiText"
 #define MyAppExeName "AntiText.exe"
