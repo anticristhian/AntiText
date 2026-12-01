@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
@@ -13,9 +14,17 @@ use crate::models::{
     AnalysisResult, BBox, SpellingError, TextRegion, expand_quad, point_in_quad, quad_dist,
     quad_is_tilted, sub_quad,
 };
-use crate::ocr::PaddleOcrEngine;
+use crate::ocr::{AnalysisCancelled, PaddleOcrEngine};
 use crate::preprocess::{extract_zoom_quad_crop, load_image_rgb};
 use crate::spellcheck::PortugueseSpellChecker;
+
+fn byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
+    let mut safe = byte_idx.min(s.len());
+    while safe > 0 && !s.is_char_boundary(safe) {
+        safe -= 1;
+    }
+    s[..safe].chars().count()
+}
 
 fn locate_word_quad(
     region: &TextRegion,
@@ -31,9 +40,13 @@ fn locate_word_quad(
         let ov_start = span_start.max(wb.char_start);
         let ov_end = span_end.min(wb.char_end);
         if ov_end > ov_start {
-            let wb_len = (wb.char_end - wb.char_start).max(1) as f32;
-            let f1 = (ov_start - wb.char_start) as f32 / wb_len;
-            let f2 = (ov_end - wb.char_start) as f32 / wb_len;
+            let wb_cstart = byte_to_char_idx(&region.text, wb.char_start);
+            let wb_cend = byte_to_char_idx(&region.text, wb.char_end);
+            let ov_cstart = byte_to_char_idx(&region.text, ov_start);
+            let ov_cend = byte_to_char_idx(&region.text, ov_end);
+            let wb_len = wb_cend.saturating_sub(wb_cstart).max(1) as f32;
+            let f1 = ov_cstart.saturating_sub(wb_cstart) as f32 / wb_len;
+            let f2 = ov_cend.saturating_sub(wb_cstart) as f32 / wb_len;
             let slice = sub_quad(wb.quad, f1, f2);
             if first_quad.is_none() {
                 first_quad = Some(slice);
@@ -51,9 +64,11 @@ fn locate_word_quad(
         return (quad, BBox::from_quad(&quad), conf_sum / count as f32);
     }
 
-    let total = region.text.len().max(1) as f32;
-    let f1 = (span_start as f32 / total).clamp(0.0, 1.0);
-    let f2 = (span_end as f32 / total).clamp(f1, 1.0);
+    let total = region.text.chars().count().max(1) as f32;
+    let c_start = byte_to_char_idx(&region.text, span_start);
+    let c_end = byte_to_char_idx(&region.text, span_end);
+    let f1 = (c_start as f32 / total).clamp(0.0, 1.0);
+    let f2 = (c_end as f32 / total).clamp(f1, 1.0);
     let quad = sub_quad(region.quad, f1, f2);
     (quad, BBox::from_quad(&quad), region.confidence)
 }
@@ -78,17 +93,31 @@ impl ImageSpellAnalyzer {
         self.analyze_rgb(&rgb, progress_cb)
     }
 
-    pub fn analyze_rgb<F>(&self, rgb: &RgbImage, mut progress_cb: F) -> Result<AnalysisResult>
+    pub fn analyze_rgb<F>(&self, rgb: &RgbImage, progress_cb: F) -> Result<AnalysisResult>
     where
         F: FnMut(f32, &str),
+    {
+        self.analyze_rgb_cancellable(rgb, progress_cb, || false)
+    }
+
+    pub fn analyze_rgb_cancellable<F, C>(
+        &self,
+        rgb: &RgbImage,
+        mut progress_cb: F,
+        is_cancelled: C,
+    ) -> Result<AnalysisResult>
+    where
+        F: FnMut(f32, &str),
+        C: Fn() -> bool,
     {
         let t0 = Instant::now();
         let (orig_w, orig_h) = rgb.dimensions();
 
         progress_cb(0.15, "Reconhecendo textos na imagem (alta precisão)...");
-        let regions = self.ocr.recognize_with_scorer(
+        let regions = self.ocr.recognize_with_scorer_cancellable(
             rgb,
             Some(&|line| self.spellchecker.orientation_plausibility(line)),
+            Some(&is_cancelled),
         )?;
 
         if regions.is_empty() {
@@ -104,9 +133,34 @@ impl ImageSpellAnalyzer {
             });
         }
 
+        let mut res = self.recheck_regions(rgb, regions, 0.0, progress_cb, is_cancelled)?;
+        res.elapsed_seconds = t0.elapsed().as_secs_f64();
+        Ok(res)
+    }
+
+    /// Re-run spellcheck and batched 2nd-pass verification on already-recognized `regions`.
+    pub fn recheck_regions<F, C>(
+        &self,
+        rgb: &RgbImage,
+        regions: Vec<TextRegion>,
+        elapsed_seconds: f64,
+        mut progress_cb: F,
+        is_cancelled: C,
+    ) -> Result<AnalysisResult>
+    where
+        F: FnMut(f32, &str),
+        C: Fn() -> bool,
+    {
+        let t0 = Instant::now();
+        let (orig_w, orig_h) = rgb.dimensions();
+
+        if is_cancelled() {
+            return Err(AnalysisCancelled.into());
+        }
+
         progress_cb(0.60, "Verificando ortografia e acentuação...");
-        struct Candidate<'a> {
-            region: &'a TextRegion,
+        struct Candidate {
+            line_text: String,
             word: String,
             bbox: BBox,
             quad: [(f32, f32); 4],
@@ -128,7 +182,7 @@ impl ImageSpellAnalyzer {
                         continue;
                     }
                     candidates.push(Candidate {
-                        region,
+                        line_text: region.text.clone(),
                         word,
                         bbox: w_bbox,
                         quad: w_quad,
@@ -138,50 +192,63 @@ impl ImageSpellAnalyzer {
             }
         }
 
-        let total_cands = candidates.len();
         let mut verified_errors = Vec::new();
-
-        for (idx, cand) in candidates.into_iter().enumerate() {
-            if total_cands > 0 {
-                let pct = 0.65 + 0.30 * ((idx + 1) as f32 / total_cands as f32);
-                let msg = format!(
-                    "Confirmando palavra suspeita ({}/{}): {}",
-                    idx + 1,
-                    total_cands,
-                    cand.word
-                );
-                progress_cb(pct, &msg);
+        if !candidates.is_empty() {
+            let mut zoom_crops = Vec::with_capacity(candidates.len());
+            for cand in &candidates {
+                if is_cancelled() {
+                    return Err(AnalysisCancelled.into());
+                }
+                zoom_crops.push(extract_zoom_quad_crop(rgb, &cand.quad, 72));
             }
 
-            let mut is_false_positive = false;
-            let crop = extract_zoom_quad_crop(rgb, &cand.quad, 72);
-            if let Ok((reread, _)) = self.ocr.verify_crop(&crop)
-                && !reread.is_empty()
-            {
-                for (rw, _, _) in self.spellchecker.extract_candidate_words(&reread) {
-                    if self.spellchecker.is_ocr_accent_or_glyph_fix(&cand.word, &rw) {
+            let msg = format!(
+                "Confirmando {} palavra(s) suspeita(s) em lote...",
+                candidates.len()
+            );
+            progress_cb(0.75, &msg);
+
+            let reread_results = self
+                .ocr
+                .verify_crops_batch(&zoom_crops, Some(&is_cancelled))?;
+
+            progress_cb(0.92, "Gerando sugestões ortográficas...");
+            for (cand, (reread, _)) in candidates.into_iter().zip(reread_results) {
+                if is_cancelled() {
+                    return Err(AnalysisCancelled.into());
+                }
+
+                let mut is_false_positive = false;
+                if !reread.is_empty() {
+                    if self.spellchecker.is_ocr_merged_words_fix(&cand.word, &reread) {
                         is_false_positive = true;
-                        break;
+                    } else {
+                        for (rw, _, _) in self.spellchecker.extract_candidate_words(&reread) {
+                            if self.spellchecker.is_ocr_accent_or_glyph_fix(&cand.word, &rw) {
+                                is_false_positive = true;
+                                break;
+                            }
+                        }
                     }
                 }
-            }
 
-            if is_false_positive {
-                continue;
-            }
+                if is_false_positive {
+                    continue;
+                }
 
-            let suggestions = self.spellchecker.suggest(&cand.word, 5);
-            verified_errors.push(SpellingError {
-                index: 0,
-                word: cand.word,
-                bbox: cand.bbox,
-                quad: cand.quad,
-                line_text: cand.region.text.clone(),
-                suggestions,
-                confidence: cand.conf,
-                verified_zoom: true,
-                ignored: false,
-            });
+                let suggestions = self.spellchecker.suggest(&cand.word, 5);
+                verified_errors.push(SpellingError {
+                    index: 0,
+                    word: cand.word,
+                    bbox: cand.bbox,
+                    quad: cand.quad,
+                    line_text: cand.line_text,
+                    suggestions,
+                    confidence: cand.conf,
+                    verified_zoom: true,
+                    ignored: false,
+                });
+            }
         }
 
         verified_errors.sort_by(|a, b| {
@@ -209,31 +276,44 @@ impl ImageSpellAnalyzer {
             regions,
             errors: verified_errors,
             total_words_checked,
-            elapsed_seconds: t0.elapsed().as_secs_f64(),
+            elapsed_seconds: if elapsed_seconds > 0.0 {
+                elapsed_seconds
+            } else {
+                t0.elapsed().as_secs_f64()
+            },
             extracted_text,
         })
     }
 }
 
-fn load_ui_font() -> Option<Vec<u8>> {
-    for candidate in [
-        r"C:\Windows\Fonts\arialbd.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
+fn load_ui_font_bytes() -> Option<Vec<u8>> {
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let fonts_dir = PathBuf::from(sys_root).join("Fonts");
+    for name in [
+        "arialbd.ttf",
+        "segoeuib.ttf",
+        "arial.ttf",
+        "segoeui.ttf",
+        "tahoma.ttf",
     ] {
-        if let Ok(bytes) = std::fs::read(candidate) {
+        let cand = fonts_dir.join(name);
+        if let Ok(bytes) = std::fs::read(&cand) {
             return Some(bytes);
         }
     }
     None
 }
 
-/// Export the original image with active red error boxes and numbered circular badges.
-pub fn export_annotated_image(
-    orig: &RgbImage,
-    errors: &[SpellingError],
-    output_path: &Path,
-) -> Result<()> {
+fn get_ui_font() -> Option<FontRef<'static>> {
+    static UI_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = UI_FONT.get_or_init(load_ui_font_bytes).as_deref()?;
+    FontRef::try_from_slice(bytes).ok()
+}
+
+/// Render a copy of `orig` with active red error boxes and numbered circular badges.
+pub fn render_annotated_image(orig: &RgbImage, errors: &[SpellingError]) -> RgbImage {
     let mut canvas = orig.clone();
     let (w, h) = canvas.dimensions();
     let img_ref = w.max(h) as f32;
@@ -241,11 +321,7 @@ pub fn export_annotated_image(
     let badge_r = (img_ref * 0.014).clamp(11.0, 22.0).round() as i32;
     let red = Rgb([220u8, 38u8, 38u8]);
     let white = Rgb([255u8, 255u8, 255u8]);
-
-    let font_bytes = load_ui_font();
-    let font = font_bytes
-        .as_deref()
-        .and_then(|b| FontRef::try_from_slice(b).ok());
+    let font = get_ui_font();
 
     for err in errors {
         if err.ignored {
@@ -339,8 +415,10 @@ pub fn export_annotated_image(
             }
 
             (
-                (x1 - (badge_r as f32 * 0.35) as i32).max(badge_r + 2),
-                (y1 - (badge_r as f32 * 0.55) as i32).max(badge_r + 2),
+                (x1 - (badge_r as f32 * 0.35) as i32)
+                    .clamp(badge_r + 2, (w as i32 - badge_r - 3).max(badge_r + 2)),
+                (y1 - (badge_r as f32 * 0.55) as i32)
+                    .clamp(badge_r + 2, (h as i32 - badge_r - 3).max(badge_r + 2)),
             )
         };
 
@@ -361,6 +439,16 @@ pub fn export_annotated_image(
         }
     }
 
+    canvas
+}
+
+/// Export the original image with active red error boxes and numbered circular badges.
+pub fn export_annotated_image(
+    orig: &RgbImage,
+    errors: &[SpellingError],
+    output_path: &Path,
+) -> Result<()> {
+    let canvas = render_annotated_image(orig, errors);
     canvas
         .save(output_path)
         .with_context(|| format!("Falha ao salvar imagem marcada em {}", output_path.display()))?;

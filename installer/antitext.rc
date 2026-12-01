@@ -1,8 +1,10 @@
+#include "antitext_version.h"
+
 1 ICON "../assets/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,0,1,0
-PRODUCTVERSION  1,0,1,0
+FILEVERSION     ANTITEXT_VER_CSV
+PRODUCTVERSION  ANTITEXT_VER_CSV
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -15,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "AntiText\0"
             VALUE "FileDescription",  "AntiText — Revisor Ortográfico de Imagens\0"
-            VALUE "FileVersion",      "1.0.1.0\0"
+            VALUE "FileVersion",      ANTITEXT_VER_STR
             VALUE "InternalName",     "AntiText\0"
             VALUE "OriginalFilename", "AntiText.exe\0"
             VALUE "ProductName",      "AntiText\0"
-            VALUE "ProductVersion",   "1.0.1.0\0"
+            VALUE "ProductVersion",   ANTITEXT_VER_STR
         END
     END
     BLOCK "VarFileInfo"

@@ -14,6 +14,141 @@ pub fn strip_accents(text: &str) -> String {
         .collect()
 }
 
+fn normalize_apostrophes(text: &str) -> String {
+    if text.contains('’') {
+        text.replace('’', "'")
+    } else {
+        text.to_string()
+    }
+}
+
+fn is_element_symbol(sym: &str) -> bool {
+    matches!(
+        sym,
+        "H" | "He"
+            | "Li"
+            | "Be"
+            | "B"
+            | "C"
+            | "N"
+            | "O"
+            | "F"
+            | "Ne"
+            | "Na"
+            | "Mg"
+            | "Al"
+            | "Si"
+            | "P"
+            | "S"
+            | "Cl"
+            | "Ar"
+            | "K"
+            | "Ca"
+            | "Sc"
+            | "Ti"
+            | "V"
+            | "Cr"
+            | "Mn"
+            | "Fe"
+            | "Co"
+            | "Ni"
+            | "Cu"
+            | "Zn"
+            | "Ga"
+            | "Ge"
+            | "As"
+            | "Se"
+            | "Br"
+            | "Kr"
+            | "Rb"
+            | "Sr"
+            | "Y"
+            | "Zr"
+            | "Nb"
+            | "Mo"
+            | "Tc"
+            | "Ru"
+            | "Rh"
+            | "Pd"
+            | "Ag"
+            | "Cd"
+            | "In"
+            | "Sn"
+            | "Sb"
+            | "Te"
+            | "I"
+            | "Xe"
+            | "Cs"
+            | "Ba"
+            | "La"
+            | "Ce"
+            | "Pr"
+            | "Nd"
+            | "Pm"
+            | "Sm"
+            | "Eu"
+            | "Gd"
+            | "Tb"
+            | "Dy"
+            | "Ho"
+            | "Er"
+            | "Tm"
+            | "Yb"
+            | "Lu"
+            | "Hf"
+            | "Ta"
+            | "W"
+            | "Re"
+            | "Os"
+            | "Ir"
+            | "Pt"
+            | "Au"
+            | "Hg"
+            | "Tl"
+            | "Pb"
+            | "Bi"
+            | "Po"
+            | "At"
+            | "Rn"
+            | "Fr"
+            | "Ra"
+            | "Ac"
+            | "Th"
+            | "Pa"
+            | "U"
+            | "Np"
+            | "Pu"
+            | "Am"
+            | "Cm"
+            | "Bk"
+            | "Cf"
+            | "Es"
+            | "Fm"
+            | "Md"
+            | "No"
+            | "Lr"
+            | "Rf"
+            | "Db"
+            | "Sg"
+            | "Bh"
+            | "Hs"
+            | "Mt"
+            | "Ds"
+            | "Rg"
+            | "Cn"
+            | "Nh"
+            | "Fl"
+            | "Mc"
+            | "Lv"
+            | "Ts"
+            | "Og"
+    )
+}
+
+fn is_one_char_pt_word(lower: &str) -> bool {
+    matches!(lower, "a" | "e" | "o" | "à" | "é")
+}
+
 pub fn get_user_dictionary_path() -> PathBuf {
     if let Some(dirs) = BaseDirs::new() {
         let dir = dirs.config_dir().join("AntiText");
@@ -169,10 +304,10 @@ pub struct PortugueseSpellChecker {
     user_dict_path: PathBuf,
     user_words: Mutex<HashSet<String>>,
     lookup_cache: Mutex<HashMap<String, bool>>,
+    suggest_cache: Mutex<HashMap<(String, usize), Vec<String>>>,
     skip_patterns: Vec<Regex>,
     word_re: Regex,
     roman_re: Regex,
-    chemical_re: Regex,
 }
 
 impl PortugueseSpellChecker {
@@ -219,7 +354,7 @@ impl PortugueseSpellChecker {
             for line in extra_raw.lines() {
                 let t = line.trim();
                 if !t.is_empty() && !t.starts_with('#') {
-                    extra_words.insert(t.to_lowercase());
+                    extra_words.insert(normalize_apostrophes(t).to_lowercase());
                 }
             }
         }
@@ -232,7 +367,7 @@ impl PortugueseSpellChecker {
             for line in u_raw.lines() {
                 let t = line.trim();
                 if !t.is_empty() && !t.starts_with('#') {
-                    user_words.insert(t.to_lowercase());
+                    user_words.insert(normalize_apostrophes(t).to_lowercase());
                 }
             }
         }
@@ -250,9 +385,8 @@ impl PortugueseSpellChecker {
             Regex::new(r"\b[A-Z]{2,4}-\d[\w-]*\b")?,
         ];
 
-        let word_re = Regex::new(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:[-'][A-Za-zÀ-ÖØ-öø-ÿ]+)*")?;
+        let word_re = Regex::new(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:[-'’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")?;
         let roman_re = Regex::new(r"^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")?;
-        let chemical_re = Regex::new(r"^([A-Z][a-z]?){2,4}$")?;
 
         Ok(Self {
             dict,
@@ -261,10 +395,10 @@ impl PortugueseSpellChecker {
             user_dict_path: resolved_user_path,
             user_words: Mutex::new(user_words),
             lookup_cache: Mutex::new(HashMap::new()),
+            suggest_cache: Mutex::new(HashMap::new()),
             skip_patterns,
             word_re,
             roman_re,
-            chemical_re,
         })
     }
 
@@ -279,7 +413,7 @@ impl PortugueseSpellChecker {
     }
 
     pub fn add_user_word(&self, word: &str) {
-        let clean = word.trim();
+        let clean = normalize_apostrophes(word.trim());
         if clean.is_empty() {
             return;
         }
@@ -290,10 +424,13 @@ impl PortugueseSpellChecker {
         if let Ok(mut cache) = self.lookup_cache.lock() {
             cache.clear();
         }
+        if let Ok(mut sc) = self.suggest_cache.lock() {
+            sc.clear();
+        }
     }
 
     pub fn remove_user_word(&self, word: &str) {
-        let clean = word.trim().to_lowercase();
+        let clean = normalize_apostrophes(word.trim()).to_lowercase();
         if clean.is_empty() {
             return;
         }
@@ -303,6 +440,9 @@ impl PortugueseSpellChecker {
         }
         if let Ok(mut cache) = self.lookup_cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut sc) = self.suggest_cache.lock() {
+            sc.clear();
         }
     }
 
@@ -323,6 +463,45 @@ impl PortugueseSpellChecker {
         let _ = std::fs::write(&self.user_dict_path, content);
     }
 
+    fn is_chemical_formula(&self, word: &str) -> bool {
+        if !word.is_ascii()
+            || !word.chars().any(|c| c.is_ascii_lowercase())
+            || word.chars().filter(|c| c.is_ascii_uppercase()).count() < 2
+        {
+            return false;
+        }
+        if self
+            .accent_index
+            .contains_key(&strip_accents(&word.to_lowercase()))
+        {
+            return false;
+        }
+
+        let bytes = word.as_bytes();
+        let mut i = 0usize;
+        let mut chunks = 0usize;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_uppercase() {
+                return false;
+            }
+            let end = if i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase() {
+                i + 2
+            } else {
+                i + 1
+            };
+            let sym = &word[i..end];
+            if !is_element_symbol(sym) {
+                return false;
+            }
+            chunks += 1;
+            if chunks > 4 {
+                return false;
+            }
+            i = end;
+        }
+        (2..=4).contains(&chunks)
+    }
+
     /// Extract spellcheck-worthy Portuguese words with exact byte spans inside `line_text`.
     pub fn extract_candidate_words(&self, line_text: &str) -> Vec<(String, usize, usize)> {
         if line_text.is_empty() {
@@ -333,9 +512,7 @@ impl PortugueseSpellChecker {
         let mut masked = vec![false; n];
         for pat in &self.skip_patterns {
             for m in pat.find_iter(line_text) {
-                for b in m.start()..m.end() {
-                    masked[b] = true;
-                }
+                masked[m.start()..m.end()].fill(true);
             }
         }
 
@@ -371,7 +548,7 @@ impl PortugueseSpellChecker {
             }
 
             // Skip chemical alloy symbols like FeCr, FeSi, FeSiMn
-            if self.chemical_re.is_match(word) && word.chars().any(|c| c.is_lowercase()) {
+            if self.is_chemical_formula(word) {
                 continue;
             }
 
@@ -392,13 +569,16 @@ impl PortugueseSpellChecker {
         if word.is_empty() {
             return true;
         }
+        let norm = normalize_apostrophes(word);
+        let key = norm.as_str();
+
         if let Ok(cache) = self.lookup_cache.lock()
-            && let Some(&cached) = cache.get(word)
+            && let Some(&cached) = cache.get(key)
         {
             return cached;
         }
 
-        let lower = word.to_lowercase();
+        let lower = key.to_lowercase();
         let mut valid = self.extra_words.contains(&lower);
         if !valid
             && let Ok(guard) = self.user_words.lock()
@@ -408,17 +588,17 @@ impl PortugueseSpellChecker {
         }
 
         if !valid {
-            if self.dict.check(word) {
+            if self.dict.check(key) {
                 valid = true;
             } else {
-                let is_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+                let is_upper = key.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
                 let is_title = {
-                    let mut ch = word.chars();
+                    let mut ch = key.chars();
                     ch.next().is_some_and(|c| c.is_uppercase())
                         && ch.all(|c| !c.is_alphabetic() || c.is_lowercase())
                 };
                 if (is_upper || is_title)
-                    && (self.dict.check(&lower) || self.dict.check(&capitalize_first(word)))
+                    && (self.dict.check(&lower) || self.dict.check(&capitalize_first(key)))
                 {
                     valid = true;
                 }
@@ -426,16 +606,69 @@ impl PortugueseSpellChecker {
         }
 
         if let Ok(mut cache) = self.lookup_cache.lock() {
-            cache.insert(word.to_string(), valid);
+            if cache.len() >= 16_384 {
+                cache.clear();
+            }
+            cache.insert(key.to_string(), valid);
         }
         valid
     }
 
-    fn diacritic_candidates(&self, word_lower: &str) -> Vec<String> {
+    fn is_valid_split_token(&self, tok: &str) -> bool {
+        let count = tok.chars().count();
+        if count == 0 {
+            return false;
+        }
+        if count == 1 {
+            return is_one_char_pt_word(&tok.to_lowercase());
+        }
+        self.is_valid(tok)
+    }
+
+    fn valid_spaced_suggestion(&self, cand: &str) -> bool {
+        let parts: Vec<&str> = cand.split_whitespace().collect();
+        if parts.len() < 2 {
+            return false;
+        }
+        parts.iter().all(|p| self.is_valid_split_token(p))
+    }
+
+    fn find_two_word_splits(&self, word_lower: &str) -> Vec<String> {
         let chars: Vec<char> = word_lower.chars().collect();
+        if chars.len() < 4 || chars.len() > 28 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for split in 1..chars.len() {
+            let left_len = split;
+            let right_len = chars.len() - split;
+            let left: String = chars[..split].iter().collect();
+            let right: String = chars[split..].iter().collect();
+
+            let left_ok = if left_len == 1 {
+                is_one_char_pt_word(&left) && right_len >= 4
+            } else {
+                self.dict.check(&left)
+            };
+            if !left_ok {
+                continue;
+            }
+            let right_ok = if right_len == 1 {
+                is_one_char_pt_word(&right) && left_len >= 4
+            } else {
+                self.dict.check(&right)
+            };
+            if right_ok {
+                out.push(format!("{left} {right}"));
+            }
+        }
+        out
+    }
+
+    fn diacritic_candidates(&self, word_base: &str) -> Vec<String> {
+        let chars: Vec<char> = word_base.chars().collect();
         let mut found = Vec::new();
         let mut seen = HashSet::new();
-        let mut one_char_variants = Vec::new();
 
         for (i, &ch) in chars.iter().enumerate() {
             if let Some(subs) = diacritic_subs(ch) {
@@ -444,20 +677,26 @@ impl PortugueseSpellChecker {
                     cand_chars[i] = rep;
                     let cand: String = cand_chars.iter().collect();
                     if self.dict.check(&cand) && seen.insert(cand.clone()) {
-                        found.push(cand.clone());
+                        found.push(cand);
                     }
-                    one_char_variants.push(cand_chars);
                 }
             }
         }
 
         if chars.len() <= 22 {
-            for base in &one_char_variants {
-                for (i, &ch) in base.iter().enumerate() {
-                    if let Some(subs) = diacritic_subs(ch) {
-                        for &rep in subs {
-                            let mut cand_chars = base.clone();
-                            cand_chars[i] = rep;
+            for i in 0..chars.len() {
+                let Some(subs_i) = diacritic_subs(chars[i]) else {
+                    continue;
+                };
+                for &rep_i in subs_i {
+                    for j in (i + 1)..chars.len() {
+                        let Some(subs_j) = diacritic_subs(chars[j]) else {
+                            continue;
+                        };
+                        for &rep_j in subs_j {
+                            let mut cand_chars = chars.clone();
+                            cand_chars[i] = rep_i;
+                            cand_chars[j] = rep_j;
                             let cand: String = cand_chars.iter().collect();
                             if self.dict.check(&cand) && seen.insert(cand.clone()) {
                                 found.push(cand);
@@ -475,6 +714,14 @@ impl PortugueseSpellChecker {
     }
 
     pub fn suggest(&self, word: &str, limit: usize) -> Vec<String> {
+        let norm_word = normalize_apostrophes(word);
+        let word = norm_word.as_str();
+        if let Ok(sc) = self.suggest_cache.lock()
+            && let Some(cached) = sc.get(&(word.to_string(), limit))
+        {
+            return cached.clone();
+        }
+
         let lower = word.to_lowercase();
         let stripped = strip_accents(&lower);
 
@@ -487,46 +734,105 @@ impl PortugueseSpellChecker {
                     push_suggestion(&mut candidates, &mut seen, stem, word, &lower);
                 }
                 if candidates.len() >= limit {
-                    return candidates;
+                    break;
                 }
             }
         }
 
-        for cand in self.diacritic_candidates(&lower) {
-            push_suggestion(&mut candidates, &mut seen, &cand, word, &lower);
-            if candidates.len() >= limit {
-                return candidates;
-            }
-        }
-
-        if !candidates.is_empty() {
-            candidates.truncate(limit);
-            return candidates;
-        }
-
-        let is_all_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-        let query = if is_all_upper { lower.as_str() } else { word };
-        let mut raw_sug = Vec::new();
-        self.dict.suggest(query, &mut raw_sug);
-        let mut fallback_spaced = Vec::new();
-        for s in raw_sug {
-            if s.contains(' ') {
-                fallback_spaced.push(s);
-            } else {
-                push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
+        if candidates.len() < limit {
+            for cand in self.diacritic_candidates(&stripped) {
+                push_suggestion(&mut candidates, &mut seen, &cand, word, &lower);
                 if candidates.len() >= limit {
                     break;
                 }
             }
         }
 
-        if candidates.is_empty() && query != lower {
-            let mut raw_sug_low = Vec::new();
-            self.dict.suggest(&lower, &mut raw_sug_low);
-            for s in raw_sug_low {
+        if candidates.is_empty() {
+            for split in self.find_two_word_splits(&lower) {
+                push_suggestion(&mut candidates, &mut seen, &split, word, &lower);
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
+
+            let is_all_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+            let query = if is_all_upper { lower.as_str() } else { word };
+            let mut raw_sug = Vec::new();
+            self.dict.suggest(query, &mut raw_sug);
+            let mut fallback_spaced = Vec::new();
+            for s in raw_sug {
                 if s.contains(' ') {
-                    fallback_spaced.push(s);
+                    if self.valid_spaced_suggestion(&s) {
+                        fallback_spaced.push(s);
+                    }
                 } else {
+                    push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                }
+            }
+
+            if candidates.is_empty() && query != lower {
+                let mut raw_sug_low = Vec::new();
+                self.dict.suggest(&lower, &mut raw_sug_low);
+                for s in raw_sug_low {
+                    if s.contains(' ') {
+                        if self.valid_spaced_suggestion(&s) {
+                            fallback_spaced.push(s);
+                        }
+                    } else {
+                        push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
+                        if candidates.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Try 1-diacritic substitutions + Hunspell suggest for double errors (e.g. "impresindivel" -> "imprescindível")
+            if candidates.is_empty() && lower.chars().count() <= 22 {
+                let chars: Vec<char> = lower.chars().collect();
+                let mut pool: Vec<String> = Vec::new();
+                let mut pool_seen: HashSet<String> = HashSet::new();
+                for (i, &ch) in chars.iter().enumerate() {
+                    if let Some(subs) = diacritic_subs(ch) {
+                        for &rep in subs {
+                            let mut v = chars.clone();
+                            v[i] = rep;
+                            let variant: String = v.iter().collect();
+                            let mut var_sug = Vec::new();
+                            self.dict.suggest(&variant, &mut var_sug);
+                            for s in var_sug {
+                                if !s.contains(' ') {
+                                    let sl = s.to_lowercase();
+                                    if sl != lower && pool_seen.insert(sl) {
+                                        pool.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let stripped_orig = strip_accents(&lower);
+                pool.sort_by_key(|s| {
+                    let sl = s.to_lowercase();
+                    (
+                        levenshtein(&strip_accents(&sl), &stripped_orig),
+                        levenshtein(&sl, &lower),
+                    )
+                });
+                for s in pool {
+                    push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                }
+            }
+
+            if candidates.is_empty() {
+                for s in fallback_spaced {
                     push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
                     if candidates.len() >= limit {
                         break;
@@ -535,56 +841,13 @@ impl PortugueseSpellChecker {
             }
         }
 
-        // Try 1-diacritic substitutions + Hunspell suggest for double errors (e.g. "impresindivel" -> "imprescindível")
-        if candidates.is_empty() && lower.chars().count() <= 22 {
-            let chars: Vec<char> = lower.chars().collect();
-            let mut pool: Vec<String> = Vec::new();
-            let mut pool_seen: HashSet<String> = HashSet::new();
-            for (i, &ch) in chars.iter().enumerate() {
-                if let Some(subs) = diacritic_subs(ch) {
-                    for &rep in subs {
-                        let mut v = chars.clone();
-                        v[i] = rep;
-                        let variant: String = v.iter().collect();
-                        let mut var_sug = Vec::new();
-                        self.dict.suggest(&variant, &mut var_sug);
-                        for s in var_sug {
-                            if !s.contains(' ') {
-                                let sl = s.to_lowercase();
-                                if sl != lower && pool_seen.insert(sl) {
-                                    pool.push(s);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let stripped_orig = strip_accents(&lower);
-            pool.sort_by_key(|s| {
-                let sl = s.to_lowercase();
-                (
-                    levenshtein(&strip_accents(&sl), &stripped_orig),
-                    levenshtein(&sl, &lower),
-                )
-            });
-            for s in pool {
-                push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
-                if candidates.len() >= limit {
-                    return candidates;
-                }
-            }
-        }
-
-        if candidates.is_empty() {
-            for s in fallback_spaced {
-                push_suggestion(&mut candidates, &mut seen, &s, word, &lower);
-                if candidates.len() >= limit {
-                    break;
-                }
-            }
-        }
-
         candidates.truncate(limit);
+        if let Ok(mut sc) = self.suggest_cache.lock() {
+            if sc.len() >= 4_096 {
+                sc.clear();
+            }
+            sc.insert((word.to_string(), limit), candidates.clone());
+        }
         candidates
     }
 
@@ -592,7 +855,37 @@ impl PortugueseSpellChecker {
         if reread_word.is_empty() || !self.is_valid(reread_word) {
             return false;
         }
-        damerau_or_ocr_close(&orig_word.to_lowercase(), &reread_word.to_lowercase())
+        let o = normalize_apostrophes(orig_word).to_lowercase();
+        let r = normalize_apostrophes(reread_word).to_lowercase();
+        damerau_or_ocr_close(&o, &r)
+    }
+
+    /// Detect when 2nd-pass zoom OCR splits a space-merged 1st-pass token (e.g. `"osriscos"` -> `"os riscos"`).
+    pub fn is_ocr_merged_words_fix(&self, orig_word: &str, reread_line: &str) -> bool {
+        let orig_low = normalize_apostrophes(orig_word).to_lowercase();
+        let tokens: Vec<&str> = self
+            .word_re
+            .find_iter(reread_line)
+            .map(|m| m.as_str())
+            .collect();
+        if tokens.len() < 2 {
+            return false;
+        }
+        for win_len in 2..=3 {
+            if tokens.len() < win_len {
+                break;
+            }
+            for w in tokens.windows(win_len) {
+                if !w.iter().all(|tok| self.is_valid_split_token(tok)) {
+                    continue;
+                }
+                let joined = normalize_apostrophes(&w.concat()).to_lowercase();
+                if damerau_or_ocr_close(&orig_low, &joined) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Score how plausible `line_text` is as upright Portuguese/measurement text versus upside-down OCR gibberish.
@@ -686,4 +979,78 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+    use crate::models::resolve_assets_dir;
+
+    fn checker() -> &'static PortugueseSpellChecker {
+        static SC: OnceLock<PortugueseSpellChecker> = OnceLock::new();
+        SC.get_or_init(|| {
+            let tmp = std::env::temp_dir().join("antitext_spellcheck_unit_dict.txt");
+            let _ = std::fs::remove_file(&tmp);
+            PortugueseSpellChecker::load(&resolve_assets_dir(), Some(tmp))
+                .expect("Failed to load spellchecker")
+        })
+    }
+
+    #[test]
+    fn test_extract_candidates_filters_and_camel_case() {
+        let sc = checker();
+        let line = "Visite www.loja.com.br ou contato@loja.com.br @perfil #promo R$ 49,90 500ml FeCr FeSiMn VoCe NaO sant’ana FP3";
+        let words: Vec<String> = sc
+            .extract_candidate_words(line)
+            .into_iter()
+            .map(|(w, _, _)| w)
+            .collect();
+        assert!(words.contains(&"Visite".to_string()));
+        assert!(words.contains(&"ou".to_string()));
+        assert!(words.contains(&"VoCe".to_string()));
+        assert!(words.contains(&"NaO".to_string()));
+        assert!(words.contains(&"sant’ana".to_string()));
+        assert!(!words.iter().any(|w| w == "FeCr" || w == "FeSiMn"));
+        assert!(!words.iter().any(|w| w.contains("loja") || w == "perfil" || w == "promo" || w == "FP"));
+    }
+
+    #[test]
+    fn test_suggestions_accents_double_errors_and_splits() {
+        let sc = checker();
+
+        // Wrong accent on inflected word
+        let inf = sc.suggest("infórmações", 5);
+        assert!(inf.iter().any(|s| s == "informações"), "got {inf:?}");
+
+        // Double error
+        let imp = sc.suggest("impresindivel", 5);
+        assert!(imp.iter().any(|s| s == "imprescindível"), "got {imp:?}");
+
+        // Merged words
+        let osr = sc.suggest("osriscos", 5);
+        assert!(osr.iter().any(|s| s == "os riscos"), "got {osr:?}");
+
+        let mant = sc.suggest("Mantenhaa", 5);
+        assert!(mant.iter().any(|s| s == "Mantenha a"), "got {mant:?}");
+
+        // Junk spaced suggestions filtered out
+        let sg = sc.suggest("SUPERGRAF", 5);
+        assert!(!sg.iter().any(|s| s.eq_ignore_ascii_case("S UPERGRAF")), "got {sg:?}");
+
+        let epi = sc.suggest("epi's", 5);
+        assert!(!epi.iter().any(|s| s == "e pi's"), "got {epi:?}");
+    }
+
+    #[test]
+    fn test_ocr_fix_and_orientation_plausibility() {
+        let sc = checker();
+        assert!(sc.is_ocr_accent_or_glyph_fix("promocao", "promoção"));
+        assert!(sc.is_ocr_merged_words_fix("osriscos", "os riscos"));
+        assert!(sc.is_ocr_merged_words_fix("Mantenhaa", "Mantenha a"));
+        assert!(!sc.is_ocr_merged_words_fix("promocao", "zxq wxy"));
+
+        assert!(sc.orientation_plausibility("Condições válidas até amanhã") > 0.3);
+        assert!(sc.orientation_plausibility("qwertz xkpqw vbnmz") < 0.0);
+    }
 }

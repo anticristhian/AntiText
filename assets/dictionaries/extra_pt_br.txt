@@ -111,7 +111,6 @@ bi
 ux
 ui
 seo
-crm
 erp
 saas
 ia
@@ -248,7 +247,6 @@ card
 gift
 box
 pack
-shop
 fashion
 look
 looks
@@ -261,7 +259,6 @@ skincare
 hair
 makeup
 nails
-spa
 wellness
 crossfit
 personal
@@ -353,5 +350,4 @@ qua
 qui
 sex
 sáb
-sab
 dom

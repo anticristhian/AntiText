@@ -193,3 +193,50 @@ pub fn resolve_assets_dir() -> PathBuf {
     }
     PathBuf::from("assets")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bbox_basics_and_from_quad() {
+        let b = BBox::new(50.0, 40.0, 10.0, 20.0);
+        assert_eq!(b.x1, 10.0);
+        assert_eq!(b.y1, 20.0);
+        assert_eq!(b.x2, 50.0);
+        assert_eq!(b.y2, 40.0);
+        assert_eq!(b.width(), 40.0);
+        assert_eq!(b.height(), 20.0);
+        assert_eq!(b.center(), (30.0, 30.0));
+
+        let q = [(10.0, 20.0), (50.0, 15.0), (55.0, 45.0), (5.0, 40.0)];
+        let fb = BBox::from_quad(&q);
+        assert_eq!(fb, BBox::new(5.0, 15.0, 55.0, 45.0));
+    }
+
+    #[test]
+    fn test_sub_quad_and_expand_quad() {
+        let q = [(0.0, 0.0), (100.0, 0.0), (100.0, 20.0), (0.0, 20.0)];
+        let sq = sub_quad(q, 0.25, 0.75);
+        assert_eq!(sq, [(25.0, 0.0), (75.0, 0.0), (75.0, 20.0), (25.0, 20.0)]);
+
+        let eq = expand_quad(q, 5.0, 2.0);
+        assert_eq!(eq, [(-5.0, -2.0), (105.0, -2.0), (105.0, 22.0), (-5.0, 22.0)]);
+    }
+
+    #[test]
+    fn test_point_in_quad_and_tilted() {
+        let axis_aligned = [(10.0, 10.0), (110.0, 10.0), (110.0, 30.0), (10.0, 30.0)];
+        assert!(!quad_is_tilted(&axis_aligned));
+        assert!(point_in_quad((50.0, 20.0), &axis_aligned));
+        assert!(!point_in_quad((5.0, 20.0), &axis_aligned));
+
+        let vertical = [(10.0, 100.0), (10.0, 10.0), (30.0, 10.0), (30.0, 100.0)];
+        assert!(!quad_is_tilted(&vertical));
+
+        let diagonal = [(10.0, 10.0), (90.0, 60.0), (80.0, 75.0), (0.0, 25.0)];
+        assert!(quad_is_tilted(&diagonal));
+        assert!(point_in_quad((45.0, 42.0), &diagonal));
+        assert!(!point_in_quad((90.0, 10.0), &diagonal));
+    }
+}

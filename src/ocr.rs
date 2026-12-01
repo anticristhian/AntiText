@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -12,6 +14,28 @@ use ort::value::Tensor;
 
 use crate::models::{BBox, TextRegion, WordBox, point_in_quad, quad_dist, sub_quad};
 use crate::preprocess::{prepare_for_ocr, warp_quad_bilinear};
+
+#[derive(Debug)]
+pub struct AnalysisCancelled;
+
+impl fmt::Display for AnalysisCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Análise cancelada.")
+    }
+}
+
+impl std::error::Error for AnalysisCancelled {}
+
+pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AnalysisCancelled>().is_some()
+}
+
+fn check_cancelled(is_cancelled: Option<&dyn Fn() -> bool>) -> Result<()> {
+    if is_cancelled.is_some_and(|f| f()) {
+        return Err(AnalysisCancelled.into());
+    }
+    Ok(())
+}
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
@@ -53,23 +77,29 @@ impl PaddleOcrEngine {
         let rec_path = models_dir.join("latin_PP-OCRv5_rec_mobile.onnx");
         let dict_path = models_dir.join("latin_dict.txt");
 
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let heavy_threads = cores.clamp(1, 6);
+        let light_threads = (cores / 2).clamp(1, 4);
+
         let det_session = Session::builder(&env)
             .map_err(|e| anyhow!("{e}"))?
-            .with_intra_threads(4)
+            .with_intra_threads(heavy_threads)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&det_path)
             .with_context(|| format!("Falha ao carregar {}", det_path.display()))?;
 
         let cls_session = Session::builder(&env)
             .map_err(|e| anyhow!("{e}"))?
-            .with_intra_threads(2)
+            .with_intra_threads(light_threads)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&cls_path)
             .with_context(|| format!("Falha ao carregar {}", cls_path.display()))?;
 
         let rec_session = Session::builder(&env)
             .map_err(|e| anyhow!("{e}"))?
-            .with_intra_threads(4)
+            .with_intra_threads(heavy_threads)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&rec_path)
             .with_context(|| format!("Falha ao carregar {}", rec_path.display()))?;
@@ -94,7 +124,7 @@ impl PaddleOcrEngine {
 
     /// Recognize all text lines and word bounding boxes in `orig` (original image coordinates).
     pub fn recognize(&self, orig: &RgbImage) -> Result<Vec<TextRegion>> {
-        self.recognize_with_scorer(orig, None)
+        self.recognize_with_scorer_cancellable(orig, None, None)
     }
 
     /// Recognize all text lines using an optional language plausibility scorer for orientation disambiguation.
@@ -103,9 +133,21 @@ impl PaddleOcrEngine {
         orig: &RgbImage,
         scorer: Option<&dyn Fn(&str) -> f32>,
     ) -> Result<Vec<TextRegion>> {
+        self.recognize_with_scorer_cancellable(orig, scorer, None)
+    }
+
+    /// Recognize all text lines with optional plausibility scorer and cooperative cancellation check.
+    pub fn recognize_with_scorer_cancellable(
+        &self,
+        orig: &RgbImage,
+        scorer: Option<&dyn Fn(&str) -> f32>,
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<TextRegion>> {
+        check_cancelled(is_cancelled)?;
         let (orig_w, orig_h) = orig.dimensions();
         let (padded, scale, pad) = prepare_for_ocr(orig, 1800, 2240, 32);
 
+        check_cancelled(is_cancelled)?;
         let quads = self.detect_boxes(&padded)?;
         if quads.is_empty() {
             return Ok(Vec::new());
@@ -190,7 +232,8 @@ impl PaddleOcrEngine {
         }
 
         // Stage 1: classify initial candidates
-        let stage1_crops: Vec<RgbImage> = cands.iter().map(|c| c.crop.clone()).collect();
+        check_cancelled(is_cancelled)?;
+        let stage1_crops: Vec<&RgbImage> = cands.iter().map(|c| &c.crop).collect();
         let stage1_p0s = self.classify_batch(&stage1_crops)?;
         for (c, p0) in cands.iter_mut().zip(stage1_p0s) {
             c.cls_p0 = p0;
@@ -198,13 +241,13 @@ impl PaddleOcrEngine {
 
         // If any horizontal non-square crop had low upright confidence, also test 180° flip
         let mut cls_flip_new = Vec::new();
-        for ci in 0..cands.len() {
-            let qi = cands[ci].quad_idx;
-            if cands[ci].shift == 0
+        for cand in &cands {
+            let qi = cand.quad_idx;
+            if cand.shift == 0
                 && !metas[qi].is_tilted
                 && !metas[qi].is_near_square
                 && !metas[qi].tried[2]
-                && cands[ci].cls_p0 < 0.90
+                && cand.cls_p0 < 0.90
             {
                 metas[qi].tried[2] = true;
                 cls_flip_new.push(CandEval {
@@ -217,7 +260,8 @@ impl PaddleOcrEngine {
             }
         }
         if !cls_flip_new.is_empty() {
-            let extra_crops: Vec<RgbImage> = cls_flip_new.iter().map(|c| c.crop.clone()).collect();
+            check_cancelled(is_cancelled)?;
+            let extra_crops: Vec<&RgbImage> = cls_flip_new.iter().map(|c| &c.crop).collect();
             let extra_p0s = self.classify_batch(&extra_crops)?;
             for (c, p0) in cls_flip_new.iter_mut().zip(extra_p0s) {
                 c.cls_p0 = p0;
@@ -226,7 +270,8 @@ impl PaddleOcrEngine {
         }
 
         // Recognize all Stage 1 candidates
-        let rec_crops: Vec<RgbImage> = cands.iter().map(|c| c.crop.clone()).collect();
+        check_cancelled(is_cancelled)?;
+        let rec_crops: Vec<&RgbImage> = cands.iter().map(|c| &c.crop).collect();
         let rec_decoded = self.recognize_crops(&rec_crops)?;
         for (c, dec) in cands.iter_mut().zip(rec_decoded) {
             c.decoded = dec;
@@ -235,16 +280,16 @@ impl PaddleOcrEngine {
         // Stage 2 rescue: if a horizontal non-square line still only tried Shift 0 and looks suspicious,
         // evaluate 180° (and 90°/270° if aspect < 1.7)
         let mut rescue = Vec::new();
-        for ci in 0..cands.len() {
-            if cands[ci].shift != 0 {
+        for cand in &cands {
+            if cand.shift != 0 {
                 continue;
             }
-            let qi = cands[ci].quad_idx;
+            let qi = cand.quad_idx;
             let meta = &mut metas[qi];
             if meta.is_tilted || meta.is_near_square || meta.tried[2] {
                 continue;
             }
-            let dec = &cands[ci].decoded;
+            let dec = &cand.decoded;
             let low_plausibility = scorer.is_some_and(|s| s(&dec.text) < 0.0);
             if dec.text.trim().is_empty() || dec.confidence < 0.88 || low_plausibility {
                 meta.tried[2] = true;
@@ -280,8 +325,10 @@ impl PaddleOcrEngine {
             }
         }
         if !rescue.is_empty() {
-            let r_crops: Vec<RgbImage> = rescue.iter().map(|c| c.crop.clone()).collect();
+            check_cancelled(is_cancelled)?;
+            let r_crops: Vec<&RgbImage> = rescue.iter().map(|c| &c.crop).collect();
             let r_p0s = self.classify_batch(&r_crops)?;
+            check_cancelled(is_cancelled)?;
             let r_dec = self.recognize_crops(&r_crops)?;
             for ((c, p0), dec) in rescue.iter_mut().zip(r_p0s).zip(r_dec) {
                 c.cls_p0 = p0;
@@ -365,15 +412,24 @@ impl PaddleOcrEngine {
         Ok(regions)
     }
 
-    /// Re-read a zoomed-in upright word crop for 2nd-pass accent/glyph verification.
-    pub fn verify_crop(&self, crop: &RgbImage) -> Result<(String, f32)> {
-        let quads = self.detect_boxes(crop)?;
-        let strip_crops = if quads.is_empty() {
-            vec![crop.clone()]
-        } else {
-            quads
-                .iter()
-                .map(|q| {
+    /// Re-read a batch of zoomed-in upright word crops for 2nd-pass accent/glyph verification.
+    pub fn verify_crops_batch(
+        &self,
+        crops: &[RgbImage],
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<(String, f32)>> {
+        if crops.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut strips: Vec<(usize, Cow<'_, RgbImage>)> = Vec::with_capacity(crops.len());
+        for (i, crop) in crops.iter().enumerate() {
+            check_cancelled(is_cancelled)?;
+            let quads = self.detect_boxes_with_limits(crop, 0.0, 512.0)?;
+            if quads.is_empty() {
+                strips.push((i, Cow::Borrowed(crop)));
+            } else {
+                for q in quads {
                     // Keep the quad oriented along (+1, 0) because extract_zoom_quad_crop already uprighted it.
                     let mut best_pts = q.pts;
                     let mut best_dx = f32::NEG_INFINITY;
@@ -386,31 +442,55 @@ impl PaddleOcrEngine {
                             best_pts = s_pts;
                         }
                     }
-                    warp_quad(crop, &best_pts)
-                })
-                .collect()
-        };
-
-        let decoded = self.recognize_crops(&strip_crops)?;
-
-        let mut texts = Vec::new();
-        let mut conf_sum = 0.0f32;
-        let mut count = 0usize;
-        for d in decoded {
-            let t = d.text.trim();
-            if !t.is_empty() && d.confidence >= 0.45 {
-                texts.push(t.to_string());
-                conf_sum += d.confidence;
-                count += 1;
+                    strips.push((i, Cow::Owned(warp_quad(crop, &best_pts))));
+                }
             }
         }
-        if count == 0 {
-            return Ok((String::new(), 0.0));
+
+        check_cancelled(is_cancelled)?;
+        let strip_refs: Vec<&RgbImage> = strips.iter().map(|(_, img)| img.as_ref()).collect();
+        let decoded = self.recognize_crops(&strip_refs)?;
+
+        let mut texts: Vec<Vec<String>> = vec![Vec::new(); crops.len()];
+        let mut conf_sums = vec![0.0f32; crops.len()];
+        let mut counts = vec![0usize; crops.len()];
+
+        for ((crop_idx, _), d) in strips.into_iter().zip(decoded) {
+            let t = d.text.trim();
+            if !t.is_empty() && d.confidence >= 0.45 {
+                texts[crop_idx].push(t.to_string());
+                conf_sums[crop_idx] += d.confidence;
+                counts[crop_idx] += 1;
+            }
         }
-        Ok((texts.join(" "), conf_sum / count as f32))
+
+        Ok((0..crops.len())
+            .map(|i| {
+                if counts[i] == 0 {
+                    (String::new(), 0.0)
+                } else {
+                    (texts[i].join(" "), conf_sums[i] / counts[i] as f32)
+                }
+            })
+            .collect())
+    }
+
+    /// Re-read a zoomed-in upright word crop for 2nd-pass accent/glyph verification.
+    pub fn verify_crop(&self, crop: &RgbImage) -> Result<(String, f32)> {
+        let mut res = self.verify_crops_batch(std::slice::from_ref(crop), None)?;
+        Ok(res.pop().unwrap_or_else(|| (String::new(), 0.0)))
     }
 
     fn detect_boxes(&self, padded: &RgbImage) -> Result<Vec<Quad>> {
+        self.detect_boxes_with_limits(padded, 736.0, 2240.0)
+    }
+
+    fn detect_boxes_with_limits(
+        &self,
+        padded: &RgbImage,
+        min_side_target: f32,
+        max_side_target: f32,
+    ) -> Result<Vec<Quad>> {
         let (pw, ph) = padded.dimensions();
         if pw < 4 || ph < 4 {
             return Ok(Vec::new());
@@ -418,13 +498,13 @@ impl PaddleOcrEngine {
 
         let min_side = pw.min(ph) as f32;
         let max_side = pw.max(ph) as f32;
-        let mut ratio = if min_side < 736.0 {
-            736.0 / min_side
+        let mut ratio = if min_side_target > 0.0 && min_side < min_side_target {
+            min_side_target / min_side
         } else {
             1.0
         };
-        if max_side * ratio > 2240.0 {
-            ratio = 2240.0 / max_side;
+        if max_side * ratio > max_side_target {
+            ratio = max_side_target / max_side;
         }
 
         let det_w = (((pw as f32 * ratio) / 32.0).round() as u32 * 32).max(32);
@@ -523,7 +603,7 @@ impl PaddleOcrEngine {
         Ok(quads)
     }
 
-    fn classify_batch(&self, crops: &[RgbImage]) -> Result<Vec<f32>> {
+    fn classify_batch(&self, crops: &[&RgbImage]) -> Result<Vec<f32>> {
         if crops.is_empty() {
             return Ok(Vec::new());
         }
@@ -541,7 +621,7 @@ impl PaddleOcrEngine {
                 let (cw, ch) = crop.dimensions();
                 let ratio = cw as f32 / ch.max(1) as f32;
                 let resized_w = ((CLS_H as f32 * ratio).ceil() as u32).clamp(1, CLS_W);
-                let resized = image::imageops::resize(crop, resized_w, CLS_H, FilterType::Triangle);
+                let resized = image::imageops::resize(*crop, resized_w, CLS_H, FilterType::Triangle);
 
                 let base = bi * 3 * plane;
                 for y in 0..CLS_H {
@@ -582,7 +662,7 @@ impl PaddleOcrEngine {
         Ok(p0_scores)
     }
 
-    fn recognize_crops(&self, crops: &[RgbImage]) -> Result<Vec<DecodedLine>> {
+    fn recognize_crops(&self, crops: &[&RgbImage]) -> Result<Vec<DecodedLine>> {
         if crops.is_empty() {
             return Ok(Vec::new());
         }
@@ -615,7 +695,7 @@ impl PaddleOcrEngine {
             let mut batch_data = vec![0.0f32; batch_n * 3 * plane];
 
             for (bi, &idx) in chunk.iter().enumerate() {
-                let crop = &crops[idx];
+                let crop = crops[idx];
                 let resized_w = ((REC_H as f32 * wh_ratios[idx]).ceil() as u32).clamp(1, target_w);
                 let resized = image::imageops::resize(crop, resized_w, REC_H, FilterType::Triangle);
 
@@ -944,4 +1024,71 @@ fn warp_quad(src: &RgbImage, pts: &[(f32, f32); 4]) -> RgbImage {
         .round()
         .max(1.0) as u32;
     warp_quad_bilinear(src, pts, crop_w, crop_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ctc_decode_probs_and_raw_logits() {
+        let vocab = vec![
+            "blank".to_string(),
+            "o".to_string(),
+            "i".to_string(),
+            " ".to_string(),
+            "a".to_string(),
+        ];
+        // Probability inputs across 6 timesteps: "o" (t=0,1), blank (t=2), "i" (t=3), " " (t=4), "a" (t=5)
+        let probs = vec![
+            0.05, 0.90, 0.02, 0.01, 0.02, // t=0 -> o
+            0.05, 0.88, 0.02, 0.03, 0.02, // t=1 -> o (collapsed)
+            0.92, 0.02, 0.02, 0.02, 0.02, // t=2 -> blank
+            0.05, 0.02, 0.90, 0.01, 0.02, // t=3 -> i
+            0.02, 0.02, 0.02, 0.92, 0.02, // t=4 -> ' '
+            0.04, 0.02, 0.02, 0.02, 0.90, // t=5 -> a
+        ];
+        let dec = ctc_decode(&probs, 6, 5, &vocab, 4.0, 4.0);
+        assert_eq!(dec.text, "oi a");
+        assert!(dec.confidence > 0.85);
+        assert_eq!(dec.words.len(), 2);
+        assert_eq!(dec.words[0].text, "oi");
+        assert_eq!(dec.words[1].text, "a");
+        assert!(dec.words[0].frac_end < dec.words[1].frac_start);
+
+        // Raw logits (negative values) trigger softmax
+        let logits = vec![
+            -5.0, 4.0, -5.0, -5.0, -5.0, // o
+            -5.0, -5.0, 4.0, -5.0, -5.0, // i
+        ];
+        let dec_raw = ctc_decode(&logits, 2, 5, &vocab, 2.0, 2.0);
+        assert_eq!(dec_raw.text, "oi");
+        assert!(dec_raw.confidence > 0.95);
+    }
+
+    #[test]
+    fn test_quad_canonicalize_unclip_and_map() {
+        let scrambled = [(100.0, 40.0), (10.0, 20.0), (10.0, 40.0), (100.0, 20.0)];
+        let canon = canonicalize_quad(scrambled);
+        assert_eq!(canon[0], (10.0, 20.0));
+        assert_eq!(canon[1], (100.0, 20.0));
+        assert_eq!(canon[2], (100.0, 40.0));
+        assert_eq!(canon[3], (10.0, 40.0));
+
+        assert_eq!(shift_quad(canon, 2)[0], (100.0, 40.0));
+
+        let unclipped = unclip_rect(&canon, 1.0);
+        assert!(unclipped[0].0 < canon[0].0 && unclipped[0].1 < canon[0].1);
+        assert!(unclipped[2].0 > canon[2].0 && unclipped[2].1 > canon[2].1);
+
+        let mapped = map_quad_to_original(
+            &[(32.0, 32.0), (232.0, 32.0), (232.0, 72.0), (32.0, 72.0)],
+            2.0,
+            32,
+            200,
+            100,
+        );
+        assert_eq!(mapped[0], (0.0, 0.0));
+        assert_eq!(mapped[2], (100.0, 20.0));
+    }
 }

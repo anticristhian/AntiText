@@ -1,9 +1,11 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, GenericImageView, Rgb, RgbImage, imageops::FilterType};
+use image::{
+    DynamicImage, ImageDecoder, Rgb, RgbImage, imageops::FilterType, metadata::Orientation,
+};
 
-use crate::models::{BBox, expand_quad, quad_dist};
+use crate::models::{expand_quad, quad_dist};
 
 /// Convert any loaded `DynamicImage` to an opaque `RgbImage`, compositing transparent
 /// images over dark gray (if light text) or white (if dark text) so lettering never vanishes.
@@ -59,15 +61,20 @@ pub fn normalize_dynamic_image(img: DynamicImage) -> RgbImage {
     }
 }
 
-/// Open an image safely from disk (Unicode/accented Windows paths supported natively) and normalize to RGB.
+/// Open an image safely from disk (Unicode/accented Windows paths supported natively),
+/// apply any EXIF orientation tag, and normalize to opaque RGB.
 pub fn load_image_rgb(path: &Path) -> Result<RgbImage> {
     let reader = image::ImageReader::open(path)
         .with_context(|| format!("Não foi possível abrir a imagem: {}", path.display()))?
         .with_guessed_format()
         .with_context(|| format!("Formato de imagem inválido: {}", path.display()))?;
-    let dyn_img = reader
-        .decode()
+    let mut decoder = reader
+        .into_decoder()
         .with_context(|| format!("Não foi possível decodificar a imagem: {}", path.display()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("Não foi possível decodificar a imagem: {}", path.display()))?;
+    dyn_img.apply_orientation(orientation);
     Ok(normalize_dynamic_image(dyn_img))
 }
 
@@ -80,57 +87,23 @@ pub fn prepare_for_ocr(
 ) -> (RgbImage, f32, u32) {
     let (w, h) = rgb.dimensions();
     let long_edge = w.max(h);
-    let mut scale = 1.0f32;
 
-    let resized: RgbImage = if long_edge > 0 && long_edge < min_long_edge {
-        scale = (max_long_edge as f32 / long_edge as f32).min(2.0);
+    if long_edge > 0 && long_edge < min_long_edge {
+        let scale = (max_long_edge as f32 / long_edge as f32).min(2.0);
         let new_w = ((w as f32 * scale).round() as u32).max(1);
         let new_h = ((h as f32 * scale).round() as u32).max(1);
-        image::imageops::resize(rgb, new_w, new_h, FilterType::CatmullRom)
-    } else {
-        rgb.clone()
-    };
+        let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::CatmullRom);
+        if pad == 0 {
+            return (resized, scale, 0);
+        }
+        return (replicate_border(&resized, pad), scale, pad);
+    }
 
     if pad == 0 {
-        return (resized, scale, 0);
+        (rgb.clone(), 1.0, 0)
+    } else {
+        (replicate_border(rgb, pad), 1.0, pad)
     }
-
-    let (rw, rh) = resized.dimensions();
-    let pw = rw + 2 * pad;
-    let ph = rh + 2 * pad;
-    let mut padded = RgbImage::new(pw, ph);
-    for y in 0..ph {
-        let sy = y.saturating_sub(pad).min(rh - 1);
-        for x in 0..pw {
-            let sx = x.saturating_sub(pad).min(rw - 1);
-            padded.put_pixel(x, y, *resized.get_pixel(sx, sy));
-        }
-    }
-
-    (padded, scale, pad)
-}
-
-/// Map a bounding box from padded/scaled OCR space back into original image pixel coordinates.
-pub fn map_box_to_original(
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    scale: f32,
-    pad: u32,
-    orig_w: u32,
-    orig_h: u32,
-) -> BBox {
-    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
-    let pf = pad as f32;
-    let max_w = orig_w as f32;
-    let max_h = orig_h as f32;
-
-    let ox1 = ((x1 - pf) * inv).clamp(0.0, max_w);
-    let oy1 = ((y1 - pf) * inv).clamp(0.0, max_h);
-    let ox2 = ((x2 - pf) * inv).clamp(0.0, max_w);
-    let oy2 = ((y2 - pf) * inv).clamp(0.0, max_h);
-    BBox::new(ox1, oy1, ox2, oy2)
 }
 
 fn replicate_border(img: &RgbImage, border: u32) -> RgbImage {
@@ -141,12 +114,32 @@ fn replicate_border(img: &RgbImage, border: u32) -> RgbImage {
     if uw == 0 || uh == 0 {
         return img.clone();
     }
-    let mut padded = RgbImage::new(uw + 2 * border, uh + 2 * border);
-    for y in 0..uh + 2 * border {
-        let sy = y.saturating_sub(border).min(uh - 1);
-        for x in 0..uw + 2 * border {
-            let sx = x.saturating_sub(border).min(uw - 1);
-            padded.put_pixel(x, y, *img.get_pixel(sx, sy));
+    let pw = uw + 2 * border;
+    let ph = uh + 2 * border;
+    let mut padded = RgbImage::new(pw, ph);
+    let src_raw = img.as_raw();
+    let dst_raw = padded.as_mut();
+    let b = border as usize;
+    let src_stride = uw as usize * 3;
+    let dst_stride = pw as usize * 3;
+
+    for y in 0..ph {
+        let sy = y.saturating_sub(border).min(uh - 1) as usize;
+        let src_row = &src_raw[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row = &mut dst_raw[y as usize * dst_stride..(y as usize + 1) * dst_stride];
+
+        // Interior pixels via single slice copy
+        dst_row[b * 3..b * 3 + src_stride].copy_from_slice(src_row);
+
+        // Left and right replicated borders
+        let left_px = &src_row[0..3];
+        for x in 0..b {
+            dst_row[x * 3..x * 3 + 3].copy_from_slice(left_px);
+        }
+        let right_px = &src_row[src_stride - 3..src_stride];
+        let right_start = b + uw as usize;
+        for x in right_start..pw as usize {
+            dst_row[x * 3..x * 3 + 3].copy_from_slice(right_px);
         }
     }
     padded
@@ -240,34 +233,66 @@ pub fn extract_zoom_quad_crop(
     replicate_border(&warped, 16)
 }
 
-/// Extract a zoomed crop around a suspect word with context padding for 2nd-pass OCR verification.
-pub fn extract_zoom_crop(orig: &RgbImage, bbox: &BBox, target_height: u32) -> RgbImage {
-    let (orig_w, orig_h) = orig.dimensions();
-    let bw = bbox.width().max(1.0);
-    let bh = bbox.height().max(1.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
 
-    let pad_y = (bh * 0.45).round().max(8.0) as u32;
-    let pad_x = (bh * 0.6).max(bw * 0.15).round().max(12.0) as u32;
+    #[test]
+    fn test_normalize_transparent_light_and_dark_text() {
+        // Light opaque pixels + transparency -> composited over dark gray [30, 30, 30]
+        let mut light_rgba = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
+        light_rgba.put_pixel(1, 1, Rgba([250, 250, 250, 255]));
+        let light_rgb = normalize_dynamic_image(DynamicImage::ImageRgba8(light_rgba));
+        assert_eq!(light_rgb.get_pixel(0, 0).0, [30, 30, 30]);
+        assert_eq!(light_rgb.get_pixel(1, 1).0, [250, 250, 250]);
 
-    let cx1 = (bbox.x1.floor().max(0.0) as u32).saturating_sub(pad_x);
-    let cy1 = (bbox.y1.floor().max(0.0) as u32).saturating_sub(pad_y);
-    let cx2 = ((bbox.x2.ceil().max(0.0) as u32) + pad_x).min(orig_w);
-    let cy2 = ((bbox.y2.ceil().max(0.0) as u32) + pad_y).min(orig_h);
+        // Dark opaque pixels + transparency -> composited over white [255, 255, 255]
+        let mut dark_rgba = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
+        dark_rgba.put_pixel(1, 1, Rgba([15, 15, 15, 255]));
+        let dark_rgb = normalize_dynamic_image(DynamicImage::ImageRgba8(dark_rgba));
+        assert_eq!(dark_rgb.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(dark_rgb.get_pixel(1, 1).0, [15, 15, 15]);
 
-    if cx2 <= cx1 || cy2 <= cy1 {
-        return orig.clone();
+        // Fully opaque RGBA preserves pixels directly
+        let opaque_rgba = RgbaImage::from_pixel(3, 3, Rgba([10, 20, 30, 255]));
+        let opaque_rgb = normalize_dynamic_image(DynamicImage::ImageRgba8(opaque_rgba));
+        assert_eq!(opaque_rgb.get_pixel(0, 0).0, [10, 20, 30]);
     }
 
-    let crop = orig.view(cx1, cy1, cx2 - cx1, cy2 - cy1).to_image();
-    let (cw, ch) = crop.dimensions();
-    let upscaled = if ch < target_height {
-        let s = (target_height as f32 / ch.max(1) as f32).min(4.0);
-        let nw = ((cw as f32 * s).round() as u32).max(1);
-        let nh = ((ch as f32 * s).round() as u32).max(1);
-        image::imageops::resize(&crop, nw, nh, FilterType::CatmullRom)
-    } else {
-        crop
-    };
+    #[test]
+    fn test_prepare_for_ocr_scaling_and_padding() {
+        // Small image gets upscaled up to 2x and padded
+        let small = RgbImage::from_pixel(400, 200, Rgb([120, 130, 140]));
+        let (out_small, scale_s, pad_s) = prepare_for_ocr(&small, 1800, 2240, 32);
+        assert!((scale_s - 2.0).abs() < 1e-4);
+        assert_eq!(pad_s, 32);
+        assert_eq!(out_small.dimensions(), (864, 464));
+        assert_eq!(out_small.get_pixel(0, 0).0, [120, 130, 140]);
 
-    replicate_border(&upscaled, 16)
+        // Large image keeps scale 1.0 and only adds border padding
+        let large = RgbImage::from_pixel(1900, 1000, Rgb([10, 20, 30]));
+        let (out_large, scale_l, pad_l) = prepare_for_ocr(&large, 1800, 2240, 16);
+        assert!((scale_l - 1.0).abs() < 1e-4);
+        assert_eq!(pad_l, 16);
+        assert_eq!(out_large.dimensions(), (1932, 1032));
+    }
+
+    #[test]
+    fn test_warp_quad_bilinear_and_zoom_crop() {
+        let mut src = RgbImage::from_pixel(40, 30, Rgb([255, 255, 255]));
+        for y in 10..20 {
+            for x in 10..30 {
+                src.put_pixel(x, y, Rgb([10, 20, 30]));
+            }
+        }
+        let quad = [(10.0, 10.0), (29.0, 10.0), (29.0, 19.0), (10.0, 19.0)];
+        let warped = warp_quad_bilinear(&src, &quad, 20, 10);
+        assert_eq!(warped.dimensions(), (20, 10));
+        assert_eq!(warped.get_pixel(10, 5).0, [10, 20, 30]);
+
+        let zoom = extract_zoom_quad_crop(&src, &quad, 72);
+        assert!(zoom.height() >= 72);
+        assert!(zoom.width() > zoom.height());
+    }
 }

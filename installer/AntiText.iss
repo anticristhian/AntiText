@@ -1,5 +1,7 @@
 #define MyAppName "AntiText"
+#ifndef MyAppVersion
 #define MyAppVersion "1.0.1"
+#endif
 #define MyAppPublisher "AntiText"
 #define MyAppURL "https://github.com/anticristhian/AntiText"
 #define MyAppExeName "AntiText.exe"
@@ -75,6 +77,10 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\AntiText\
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\AntiText"; ValueType: string; ValueData: "Revisar ortografia com AntiText"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\AntiText"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\AntiText\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\AntiText"; ValueType: string; ValueData: "Revisar ortografia com AntiText"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\AntiText"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName}"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\AntiText\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
