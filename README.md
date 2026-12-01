@@ -4,13 +4,17 @@
 
 ## Download e Instalação (Windows 64-bit)
 
-Acesse a página de [**Releases**](https://github.com/anticristhian/AntiText/releases) e escolha uma das opções:
+Escolha uma das opções abaixo para baixar direto:
 
-1. **Instalador padrão para Windows (recomendado):** baixe `AntiText-Setup-1.0.0.exe`, execute e siga o assistente em português.
+1. **Instalador padrão para Windows (recomendado):** [**Baixar AntiText-Setup-1.0.0.exe**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-Setup-1.0.0.exe)
+   - Execute o instalador e siga o assistente em português.
    - Cria atalho no Menu Iniciar e (opcionalmente) na Área de Trabalho.
    - Adiciona a opção **"Revisar ortografia com AntiText"** ao menu de contexto (botão direito) de imagens no Explorador de Arquivos do Windows.
    - Inclui desinstalador padrão em *Configurações > Aplicativos*.
-2. **Versão Portátil (sem instalação):** baixe `AntiText-1.0.0-Windows-x64-Portable.zip`, extraia em qualquer pasta e abra `AntiText.exe`.
+2. **Versão Portátil (sem instalação):** [**Baixar AntiText-1.0.0-Windows-x64-Portable.zip**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-1.0.0-Windows-x64-Portable.zip)
+   - Extraia em qualquer pasta e abra `AntiText.exe`.
+
+*(Você também pode acessar a página [**Releases**](https://github.com/anticristhian/AntiText/releases) no menu lateral direito do repositório e rolar até a seção **Assets** da versão mais recente.)*
 
 > **Requisito do sistema:** Windows 10 ou Windows 11 (64-bit). Caso o Windows não possua o pacote *Microsoft Visual C++ Redistributable (x64)* instalado, baixe-o gratuitamente no site oficial da Microsoft para execução do ONNX Runtime.
 
