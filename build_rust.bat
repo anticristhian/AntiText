@@ -17,8 +17,10 @@ if %ERRORLEVEL% NEQ 0 (
 )
 echo Executavel gerado em: "%~dp0target\release\antitext.exe"
 
-set "APP_VERSION=1.0.1"
-for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "(Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*\"([^\"]+)\"' | Select-Object -First 1).Matches.Groups[1].Value"`) do set "APP_VERSION=%%V"
+set "APP_VERSION=1.1.0"
+for /f "tokens=2 delims==" %%V in ('findstr /r "^version *=" Cargo.toml') do set "APP_VERSION=%%V"
+set "APP_VERSION=%APP_VERSION: =%"
+set "APP_VERSION=%APP_VERSION:"=%"
 
 set "ISCC_EXE="
 if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"

@@ -18,6 +18,7 @@ use crate::models::{
 };
 use crate::preprocess::{load_image_rgb, normalize_dynamic_image};
 use crate::spellcheck::SpellLanguage;
+use crate::updater::{self, ReleaseInfo, UpdateSettings};
 
 const SUPPORTED_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
 const MAX_DISPLAY_TEXTURE_DIM: u32 = 4096;
@@ -33,6 +34,9 @@ enum WorkerEvent {
     Progress { job_id: u64, pct: f32, msg: String },
     AnalysisDone { job_id: u64, result: Result<AnalysisResult, String> },
     ExportDone { is_clipboard: bool, result: Result<String, String> },
+    UpdateCheckDone { manual: bool, result: Result<Option<ReleaseInfo>, String> },
+    UpdateDownloadProgress { downloaded: u64, total: Option<u64> },
+    UpdateDownloadDone { result: Result<PathBuf, String>, silent: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,17 @@ pub struct AntiTextApp {
     dict_input: String,
     dict_changed: bool,
     dict_words_cache: Vec<String>,
+
+    // Auto-updater state
+    update_settings: UpdateSettings,
+    is_installed: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    update_download_progress: Option<(u64, Option<u64>)>,
+    update_available: Option<ReleaseInfo>,
+    update_banner_dismissed: bool,
+    update_status_msg: Option<String>,
+    update_modal_open: bool,
 }
 
 impl AntiTextApp {
@@ -113,6 +128,22 @@ impl AntiTextApp {
             Some(p) => (vec![p.clone()], Some(PendingSource::Path(p))),
             None => (Vec::new(), None),
         };
+
+        let update_settings = UpdateSettings::load();
+        let is_installed = updater::is_installed_mode();
+        let update_checking = update_settings.check_on_startup;
+        if update_checking {
+            let tx_upd = tx.clone();
+            let ctx_upd = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
+                let _ = tx_upd.send(WorkerEvent::UpdateCheckDone {
+                    manual: false,
+                    result,
+                });
+                ctx_upd.request_repaint();
+            });
+        }
 
         Self {
             analyzer: None,
@@ -151,6 +182,15 @@ impl AntiTextApp {
             dict_input: String::new(),
             dict_changed: false,
             dict_words_cache: Vec::new(),
+            update_settings,
+            is_installed,
+            update_checking,
+            update_downloading: false,
+            update_download_progress: None,
+            update_available: None,
+            update_banner_dismissed: false,
+            update_status_msg: None,
+            update_modal_open: false,
         }
     }
 
@@ -241,8 +281,115 @@ impl AntiTextApp {
                         }
                     }
                 }
+                WorkerEvent::UpdateCheckDone { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            let is_skipped = !manual
+                                && self.update_settings.skipped_version.as_deref()
+                                    == Some(info.version.as_str());
+                            let auto_install = !manual
+                                && !is_skipped
+                                && self.update_settings.auto_update
+                                && self.is_installed
+                                && info.installer_url.is_some();
+
+                            self.update_status_msg = Some(format!(
+                                "Nova versão disponível: v{} (atual: v{}).",
+                                info.version,
+                                updater::CURRENT_VERSION
+                            ));
+                            self.update_available = Some(info.clone());
+                            self.update_banner_dismissed = is_skipped;
+
+                            if auto_install {
+                                self.start_update_download(ctx, info, true);
+                            }
+                        }
+                        Ok(None) => {
+                            self.update_available = None;
+                            if manual {
+                                self.update_status_msg = Some(format!(
+                                    "Você já está na versão mais recente (v{}).",
+                                    updater::CURRENT_VERSION
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_status_msg = Some(err);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::UpdateDownloadProgress { downloaded, total } => {
+                    self.update_download_progress = Some((downloaded, total));
+                }
+                WorkerEvent::UpdateDownloadDone { result, silent } => {
+                    self.update_downloading = false;
+                    self.update_download_progress = None;
+                    match result {
+                        Ok(installer_path) => match updater::launch_installer(&installer_path, silent)
+                        {
+                            Ok(()) => {
+                                self.status_footer =
+                                    "Iniciando instalador da atualização...".to_string();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                let msg = format!("Erro ao iniciar instalador: {e:#}");
+                                self.update_status_msg = Some(msg.clone());
+                                self.status_footer = msg;
+                            }
+                        },
+                        Err(err) => {
+                            self.update_status_msg = Some(err.clone());
+                            self.status_footer = err;
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status_msg = Some("Verificando atualizações no GitHub...".to_string());
+        }
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::UpdateCheckDone { manual, result });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, info: ReleaseInfo, silent: bool) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_banner_dismissed = false;
+        self.update_download_progress = Some((0, info.installer_size));
+        self.update_status_msg = Some(format!("Baixando atualização v{}...", info.version));
+        self.status_footer = format!("Baixando atualização v{}...", info.version);
+
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let result = updater::download_installer(&info, |downloaded, total| {
+                let _ = tx.send(WorkerEvent::UpdateDownloadProgress { downloaded, total });
+                ctx_bg.request_repaint();
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::UpdateDownloadDone { result, silent });
+            ctx_bg.request_repaint();
+        });
     }
 
     fn open_images(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
@@ -762,6 +909,30 @@ impl AntiTextApp {
                         .on_hover_text("Exibir contorno azul em todos os textos identificados");
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let has_upd = self.update_available.is_some();
+                        let upd_btn = if has_upd {
+                            egui::Button::new(
+                                RichText::new("Atualizar ●")
+                                    .color(Color32::from_rgb(30, 64, 175))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(219, 234, 254))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(147, 197, 253)))
+                            .min_size(Vec2::new(98.0, 30.0))
+                        } else {
+                            egui::Button::new("Atualizações").min_size(Vec2::new(98.0, 30.0))
+                        };
+                        if ui
+                            .add(upd_btn)
+                            .on_hover_text(format!(
+                                "Verificar e configurar atualizações (v{})",
+                                updater::CURRENT_VERSION
+                            ))
+                            .clicked()
+                        {
+                            self.update_modal_open = true;
+                        }
+
                         if ui
                             .add_enabled(
                                 self.analyzer.is_some(),
@@ -774,6 +945,116 @@ impl AntiTextApp {
                             self.dict_modal_open = true;
                         }
                     });
+                });
+            });
+    }
+
+    fn draw_update_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.update_downloading && (self.update_available.is_none() || self.update_banner_dismissed)
+        {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let info_clone = self.update_available.clone();
+
+        egui::Panel::top("update_banner")
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(239, 246, 255))
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(147, 197, 253))),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if self.update_downloading {
+                        let ver = info_clone
+                            .as_ref()
+                            .map(|i| i.version.as_str())
+                            .unwrap_or("");
+                        let (pct, label) = match self.update_download_progress {
+                            Some((dl, Some(tot))) if tot > 0 => (
+                                (dl as f32 / tot as f32).clamp(0.0, 1.0),
+                                format!(
+                                    "Baixando AntiText v{ver}... {:.1} / {:.1} MB",
+                                    dl as f64 / 1_048_576.0,
+                                    tot as f64 / 1_048_576.0
+                                ),
+                            ),
+                            Some((dl, None)) => (
+                                0.0,
+                                format!(
+                                    "Baixando AntiText v{ver}... {:.1} MB",
+                                    dl as f64 / 1_048_576.0
+                                ),
+                            ),
+                            _ => (0.0, format!("Baixando AntiText v{ver}...")),
+                        };
+                        ui.label(
+                            RichText::new(label)
+                                .strong()
+                                .color(Color32::from_rgb(30, 64, 175)),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(pct)
+                                .desired_width(180.0)
+                                .animate(true),
+                        );
+                    } else if let Some(info) = info_clone {
+                        ui.label(
+                            RichText::new(format!(
+                                "Nova versão disponível: AntiText v{} (atual: v{})",
+                                info.version,
+                                updater::CURRENT_VERSION
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(30, 64, 175)),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("✕")
+                                .on_hover_text("Ocultar aviso nesta sessão")
+                                .clicked()
+                            {
+                                self.update_banner_dismissed = true;
+                            }
+
+                            if ui
+                                .small_button("Ignorar versão")
+                                .on_hover_text("Não avisar novamente sobre esta versão")
+                                .clicked()
+                            {
+                                self.update_settings.skipped_version = Some(info.version.clone());
+                                self.update_settings.save();
+                                self.update_banner_dismissed = true;
+                            }
+
+                            if ui.small_button("Detalhes").clicked() {
+                                self.update_modal_open = true;
+                            }
+
+                            if info.installer_url.is_some() {
+                                let btn = egui::Button::new(
+                                    RichText::new("Atualizar agora")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(37, 99, 235));
+                                if ui.add(btn).clicked() {
+                                    self.start_update_download(&ctx, info, self.is_installed);
+                                }
+                            } else {
+                                let url = info
+                                    .portable_url
+                                    .as_deref()
+                                    .unwrap_or(info.html_url.as_str());
+                                if ui.button("Baixar atualização").clicked() {
+                                    updater::open_url_in_browser(url);
+                                }
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -1868,6 +2149,152 @@ impl AntiTextApp {
             }
         }
     }
+
+    fn draw_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_modal_open {
+            return;
+        }
+        let mut open = self.update_modal_open;
+        let mut close_now = false;
+        let mut trigger_check = false;
+        let mut trigger_download: Option<(ReleaseInfo, bool)> = None;
+        let mut settings_changed = false;
+
+        egui::Window::new("Atualizações — AntiText")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([440.0, 360.0])
+            .show(ctx, |ui| {
+                let mode_label = if self.is_installed {
+                    "Instalado (Windows)"
+                } else {
+                    "Portátil / Desenvolvimento"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Versão atual: v{}  •  Modo: {mode_label}",
+                        updater::CURRENT_VERSION
+                    ))
+                    .strong(),
+                );
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(
+                        &mut self.update_settings.check_on_startup,
+                        "Verificar atualizações automaticamente ao abrir o AntiText",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut self.update_settings.auto_update,
+                        "Atualização automática (baixar e instalar automaticamente quando houver nova versão)",
+                    )
+                    .on_hover_text(
+                        "Aplica-se à versão instalada no Windows. Na versão portátil, exibe aviso com link de download.",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if let Some(msg) = &self.update_status_msg {
+                    ui.label(RichText::new(msg).color(Color32::from_rgb(30, 64, 175)));
+                    ui.add_space(4.0);
+                }
+
+                if self.update_downloading {
+                    let pct = match self.update_download_progress {
+                        Some((dl, Some(tot))) if tot > 0 => (dl as f32 / tot as f32).clamp(0.0, 1.0),
+                        _ => 0.0,
+                    };
+                    ui.add(egui::ProgressBar::new(pct).animate(true));
+                    ui.add_space(6.0);
+                } else if let Some(info) = &self.update_available {
+                    if !info.notes.is_empty() {
+                        ui.label(RichText::new("Novidades desta versão:").strong());
+                        egui::ScrollArea::vertical()
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.label(&info.notes);
+                            });
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if info.installer_url.is_some() {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("Baixar e instalar v{}", info.version))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(37, 99, 235));
+                            if ui.add(btn).clicked() {
+                                trigger_download = Some((info.clone(), self.is_installed));
+                            }
+                        }
+                        if !self.is_installed
+                            && let Some(port_url) = &info.portable_url
+                            && ui.button("Baixar ZIP portátil").clicked()
+                        {
+                            updater::open_url_in_browser(port_url);
+                        }
+                        if ui.button("Abrir no GitHub").clicked() {
+                            updater::open_url_in_browser(&info.html_url);
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.update_checking && !self.update_downloading,
+                            egui::Button::new(if self.update_checking {
+                                "Verificando..."
+                            } else {
+                                "Verificar agora"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        trigger_check = true;
+                    }
+
+                    if ui.button("Página de Releases").clicked() {
+                        updater::open_url_in_browser(updater::RELEASES_PAGE_URL);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Fechar").clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if settings_changed {
+            self.update_settings.save();
+        }
+        if trigger_check {
+            self.start_update_check(ctx, true);
+        }
+        if let Some((info, silent)) = trigger_download {
+            self.start_update_download(ctx, info, silent);
+        }
+        self.update_modal_open = open && !close_now;
+    }
 }
 
 impl eframe::App for AntiTextApp {
@@ -1878,6 +2305,7 @@ impl eframe::App for AntiTextApp {
         self.handle_global_shortcuts_and_drops(&ctx);
 
         self.draw_toolbar(ui);
+        self.draw_update_banner(ui);
 
         egui::Panel::bottom("status_bar")
             .frame(
@@ -1897,9 +2325,12 @@ impl eframe::App for AntiTextApp {
         self.draw_right_panel(ui);
         self.draw_viewer(ui);
         self.draw_dictionary_modal(&ctx);
+        self.draw_update_modal(&ctx);
 
         if self.analyzing
             || self.exporting
+            || self.update_checking
+            || self.update_downloading
             || self.copied_chip.is_some()
             || self.copied_all_until.is_some()
             || self.copied_report_until.is_some()
@@ -2008,6 +2439,15 @@ mod tests {
             dict_input: String::new(),
             dict_changed: false,
             dict_words_cache: Vec::new(),
+            update_settings: UpdateSettings::default(),
+            is_installed: false,
+            update_checking: false,
+            update_downloading: false,
+            update_download_progress: None,
+            update_available: None,
+            update_banner_dismissed: false,
+            update_status_msg: None,
+            update_modal_open: false,
         }
     }
 
