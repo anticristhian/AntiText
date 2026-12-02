@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -197,17 +198,20 @@ fn parse_release_json(json_str: &str) -> Result<Option<ReleaseInfo>> {
     }))
 }
 
-fn build_http_agent(read_timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn build_http_agent(read_timeout: Duration) -> Result<ureq::Agent> {
+    let tls = native_tls::TlsConnector::new()
+        .context("Falha ao inicializar TLS nativo para conexões HTTPS")?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(read_timeout)
         .user_agent(&format!("AntiText/{CURRENT_VERSION}"))
-        .build()
+        .build())
 }
 
 /// Query GitHub Releases for a newer version than `CURRENT_VERSION`.
 pub fn check_for_update() -> Result<Option<ReleaseInfo>> {
-    let agent = build_http_agent(Duration::from_secs(15));
+    let agent = build_http_agent(Duration::from_secs(15))?;
     let resp = agent
         .get(LATEST_RELEASE_API)
         .set("Accept", "application/vnd.github+json")
@@ -259,7 +263,7 @@ where
     let dest_path = std::env::temp_dir().join(&safe_name);
     let part_path = std::env::temp_dir().join(format!("{safe_name}.part"));
 
-    let agent = build_http_agent(Duration::from_secs(300));
+    let agent = build_http_agent(Duration::from_secs(300))?;
     let resp = agent
         .get(url)
         .call()
@@ -407,5 +411,22 @@ mod tests {
         let loaded = UpdateSettings::load_from(&tmp);
         assert_eq!(loaded, s);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_http_agent_has_tls_configured() {
+        let agent = build_http_agent(Duration::from_secs(2))
+            .expect("native-tls agent should initialize");
+        // Calling an unroutable HTTPS localhost port must fail with a transport/connection error,
+        // NOT with "no TLS backend is configured".
+        let err = agent
+            .get("https://127.0.0.1:1/")
+            .call()
+            .expect_err("port 1 should not answer");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("no TLS backend"),
+            "TLS backend should be configured, got: {msg}"
+        );
     }
 }

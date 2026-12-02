@@ -17,7 +17,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 echo Executavel gerado em: "%~dp0target\release\antitext.exe"
 
-set "APP_VERSION=1.1.0"
+set "APP_VERSION=1.1.1"
 for /f "tokens=2 delims==" %%V in ('findstr /r "^version *=" Cargo.toml') do set "APP_VERSION=%%V"
 set "APP_VERSION=%APP_VERSION: =%"
 set "APP_VERSION=%APP_VERSION:"=%"

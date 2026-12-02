@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +11,7 @@ use eframe::egui::{
 };
 use image::{DynamicImage, RgbImage, RgbaImage, imageops::FilterType};
 
-use crate::analyzer::{ImageSpellAnalyzer, export_annotated_image, render_annotated_image};
+use crate::analyzer::ImageSpellAnalyzer;
 use crate::models::{
     AnalysisResult, BBox, expand_quad, point_in_quad, quad_dist, quad_is_tilted, resolve_assets_dir,
 };
@@ -33,13 +32,12 @@ enum WorkerEvent {
     WarmupDone(Result<Arc<ImageSpellAnalyzer>, String>),
     Progress { job_id: u64, pct: f32, msg: String },
     AnalysisDone { job_id: u64, result: Result<AnalysisResult, String> },
-    ExportDone { is_clipboard: bool, result: Result<String, String> },
     UpdateCheckDone { manual: bool, result: Result<Option<ReleaseInfo>, String> },
     UpdateDownloadProgress { downloaded: u64, total: Option<u64> },
     UpdateDownloadDone { result: Result<PathBuf, String>, silent: bool },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightTab {
     Errors,
     ExtractedText,
@@ -62,7 +60,6 @@ pub struct AntiTextApp {
 
     result: Option<AnalysisResult>,
     analyzing: bool,
-    exporting: bool,
     progress_pct: f32,
     progress_msg: String,
     status_footer: String,
@@ -84,7 +81,6 @@ pub struct AntiTextApp {
     copied_chip: Option<(usize, String, Instant)>,
     copied_all_until: Option<Instant>,
     copied_report_until: Option<Instant>,
-    copied_marked_until: Option<Instant>,
     dict_modal_open: bool,
     dict_input: String,
     dict_changed: bool,
@@ -159,7 +155,6 @@ impl AntiTextApp {
             queue_index: 0,
             result: None,
             analyzing: false,
-            exporting: false,
             progress_pct: 0.0,
             progress_msg: String::new(),
             status_footer: "Carregando motor de alta precisão e dicionários PT-BR / EN-US...".to_string(),
@@ -177,7 +172,6 @@ impl AntiTextApp {
             copied_chip: None,
             copied_all_until: None,
             copied_report_until: None,
-            copied_marked_until: None,
             dict_modal_open: false,
             dict_input: String::new(),
             dict_changed: false,
@@ -203,9 +197,6 @@ impl AntiTextApp {
         }
         if self.copied_report_until.is_some_and(|until| now >= until) {
             self.copied_report_until = None;
-        }
-        if self.copied_marked_until.is_some_and(|until| now >= until) {
-            self.copied_marked_until = None;
         }
     }
 
@@ -260,24 +251,6 @@ impl AntiTextApp {
                             Err(err) => {
                                 self.status_footer = format!("Erro na análise: {err}");
                             }
-                        }
-                    }
-                }
-                WorkerEvent::ExportDone {
-                    is_clipboard,
-                    result,
-                } => {
-                    self.exporting = false;
-                    match result {
-                        Ok(msg) => {
-                            self.status_footer = msg;
-                            if is_clipboard {
-                                self.copied_marked_until =
-                                    Some(Instant::now() + Duration::from_millis(1400));
-                            }
-                        }
-                        Err(err) => {
-                            self.status_footer = err;
                         }
                     }
                 }
@@ -594,80 +567,32 @@ impl AntiTextApp {
         });
     }
 
-    fn export_marked(&mut self, ctx: &egui::Context) {
-        if self.exporting {
-            return;
+    fn clear_current_analysis(&mut self) {
+        let _ = self.next_job_id();
+        self.current_rgb = None;
+        self.current_path = None;
+        self.current_label.clear();
+        self.image_size = Vec2::ZERO;
+        self.texture = None;
+        self.image_queue.clear();
+        self.queue_index = 0;
+        self.result = None;
+        self.analyzing = false;
+        self.progress_pct = 0.0;
+        self.progress_msg.clear();
+        self.pending_after_warmup = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.fit_requested = true;
+        self.selected_error = None;
+        self.scroll_to_error = None;
+        self.active_tab = RightTab::Errors;
+        self.copied_chip = None;
+        self.copied_all_until = None;
+        self.copied_report_until = None;
+        if self.analyzer.is_some() {
+            self.status_footer = "Análise limpa. Pronto para uma nova avaliação.".to_string();
         }
-        let (Some(rgb), Some(res)) = (&self.current_rgb, &self.result) else {
-            return;
-        };
-        let default_name = self
-            .current_path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .map(|s| format!("{s}_revisada.png"))
-            .unwrap_or_else(|| "imagem_revisada.png".to_string());
-
-        if let Some(out) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("PNG", &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .save_file()
-        {
-            self.exporting = true;
-            self.status_footer = "Exportando imagem marcada...".to_string();
-            let rgb_clone = rgb.clone();
-            let errors_clone = res.errors.clone();
-            let tx = self.tx.clone();
-            let ctx_bg = ctx.clone();
-            std::thread::spawn(move || {
-                let result = export_annotated_image(&rgb_clone, &errors_clone, &out)
-                    .map(|()| format!("Imagem marcada salva em: {}", out.display()))
-                    .map_err(|err| format!("Erro ao exportar imagem: {err}"));
-                let _ = tx.send(WorkerEvent::ExportDone {
-                    is_clipboard: false,
-                    result,
-                });
-                ctx_bg.request_repaint();
-            });
-        }
-    }
-
-    fn copy_marked_to_clipboard(&mut self, ctx: &egui::Context) {
-        if self.exporting {
-            return;
-        }
-        let (Some(rgb), Some(res)) = (&self.current_rgb, &self.result) else {
-            return;
-        };
-        self.exporting = true;
-        self.status_footer = "Preparando imagem marcada para cópia...".to_string();
-        let rgb_clone = rgb.clone();
-        let errors_clone = res.errors.clone();
-        let tx = self.tx.clone();
-        let ctx_bg = ctx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<String, String> {
-                let annotated = render_annotated_image(&rgb_clone, &errors_clone);
-                let (w, h) = annotated.dimensions();
-                let rgba = DynamicImage::ImageRgb8(annotated).to_rgba8();
-                let mut cb = arboard::Clipboard::new()
-                    .map_err(|e| format!("Não foi possível acessar a área de transferência: {e}"))?;
-                cb.set_image(arboard::ImageData {
-                    width: w as usize,
-                    height: h as usize,
-                    bytes: Cow::Owned(rgba.into_raw()),
-                })
-                .map_err(|e| format!("Erro ao copiar imagem marcada: {e}"))?;
-                Ok("Imagem marcada copiada para a área de transferência.".to_string())
-            })();
-            let _ = tx.send(WorkerEvent::ExportDone {
-                is_clipboard: true,
-                result,
-            });
-            ctx_bg.request_repaint();
-        });
     }
 
     fn apply_zoom_anchored_center(&mut self, new_zoom: f32) {
@@ -715,9 +640,6 @@ impl AntiTextApp {
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) && !self.dict_modal_open {
             self.paste_from_clipboard(ctx);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) && self.current_rgb.is_some() {
-            self.start_analysis(ctx);
         }
 
         if !self.dict_modal_open && !ctx.egui_wants_keyboard_input() {
@@ -793,45 +715,21 @@ impl AntiTextApp {
                         self.paste_from_clipboard(&ctx);
                     }
 
-                    if ui
-                        .add_enabled(
-                            self.current_rgb.is_some(),
-                            egui::Button::new("Reanalisar").min_size(Vec2::new(90.0, 30.0)),
-                        )
-                        .on_hover_text("Analisar novamente (F5)")
-                        .clicked()
-                    {
-                        self.start_analysis(&ctx);
-                    }
-
-                    let can_export =
-                        self.current_rgb.is_some() && self.result.is_some() && !self.exporting;
+                    let has_content = self.current_rgb.is_some()
+                        || self.result.is_some()
+                        || self.analyzing
+                        || !self.image_queue.is_empty()
+                        || self.pending_after_warmup.is_some();
 
                     if ui
                         .add_enabled(
-                            can_export,
-                            egui::Button::new("Salvar Marcada").min_size(Vec2::new(115.0, 30.0)),
+                            has_content,
+                            egui::Button::new("Limpar").min_size(Vec2::new(76.0, 30.0)),
                         )
-                        .on_hover_text("Exportar imagem com os erros destacados")
+                        .on_hover_text("Remover a análise atual e deixar em branco para uma nova avaliação")
                         .clicked()
                     {
-                        self.export_marked(&ctx);
-                    }
-
-                    let copy_marked_label = if self.copied_marked_until.is_some() {
-                        "✓ Marcada Copiada!"
-                    } else {
-                        "Copiar Marcada"
-                    };
-                    if ui
-                        .add_enabled(
-                            can_export,
-                            egui::Button::new(copy_marked_label).min_size(Vec2::new(118.0, 30.0)),
-                        )
-                        .on_hover_text("Copiar imagem com marcações para a área de transferência")
-                        .clicked()
-                    {
-                        self.copy_marked_to_clipboard(&ctx);
+                        self.clear_current_analysis();
                     }
 
                     if self.image_queue.len() > 1 {
@@ -2328,13 +2226,11 @@ impl eframe::App for AntiTextApp {
         self.draw_update_modal(&ctx);
 
         if self.analyzing
-            || self.exporting
             || self.update_checking
             || self.update_downloading
             || self.copied_chip.is_some()
             || self.copied_all_until.is_some()
             || self.copied_report_until.is_some()
-            || self.copied_marked_until.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
@@ -2416,7 +2312,6 @@ mod tests {
                 extracted_text: String::new(),
             }),
             analyzing: false,
-            exporting: false,
             progress_pct: 1.0,
             progress_msg: String::new(),
             status_footer: String::new(),
@@ -2434,7 +2329,6 @@ mod tests {
             copied_chip: None,
             copied_all_until: None,
             copied_report_until: None,
-            copied_marked_until: None,
             dict_modal_open: false,
             dict_input: String::new(),
             dict_changed: false,
@@ -2627,13 +2521,95 @@ mod tests {
         app.copied_chip = Some((1, "Promoção".to_string(), past));
         app.copied_all_until = Some(past);
         app.copied_report_until = Some(past);
-        app.copied_marked_until = Some(past);
 
         app.clear_expired_timers(Instant::now());
 
         assert!(app.copied_chip.is_none());
         assert!(app.copied_all_until.is_none());
         assert!(app.copied_report_until.is_none());
-        assert!(app.copied_marked_until.is_none());
+    }
+
+    #[test]
+    fn test_toolbar_clear_resets_analysis_and_hides_removed_options() {
+        let mut app = new_test_app(vec![SpellingError {
+            index: 1,
+            word: "Promocao".to_string(),
+            bbox: BBox::new(10.0, 10.0, 90.0, 30.0),
+            quad: [(10.0, 10.0), (90.0, 10.0), (90.0, 30.0), (10.0, 30.0)],
+            line_text: "Promocao".to_string(),
+            suggestions: vec!["Promoção".to_string()],
+            confidence: 0.99,
+            verified_zoom: true,
+            ignored: false,
+        }]);
+        app.current_rgb = Some(RgbImage::new(16, 16));
+        app.current_path = Some(PathBuf::from("teste.png"));
+        app.current_label = "teste.png".to_string();
+        app.image_size = Vec2::new(16.0, 16.0);
+        app.image_queue = vec![PathBuf::from("teste.png")];
+        app.analyzing = true;
+        app.selected_error = Some(1);
+        app.active_tab = RightTab::ExtractedText;
+        let prev_job_id = app.job_counter;
+
+        let ctx = egui::Context::default();
+        let run_toolbar = |ctx: &egui::Context, app: &mut AntiTextApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1240.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw_toolbar(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        let out = run_toolbar(&ctx, &mut app, Vec::new());
+        assert!(find_first_text_center(&out, "Reanalisar").is_none());
+        assert!(find_first_text_center(&out, "Salvar Marcada").is_none());
+        assert!(find_first_text_center(&out, "Copiar Marcada").is_none());
+
+        let clear_pos =
+            find_first_text_center(&out, "Limpar").expect("Limpar button should be rendered");
+        let _ = run_toolbar(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clear_pos),
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_toolbar(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(clear_pos),
+                egui::Event::PointerButton {
+                    pos: clear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert!(app.current_rgb.is_none());
+        assert!(app.current_path.is_none());
+        assert!(app.current_label.is_empty());
+        assert_eq!(app.image_size, Vec2::ZERO);
+        assert!(app.texture.is_none());
+        assert!(app.image_queue.is_empty());
+        assert_eq!(app.queue_index, 0);
+        assert!(app.result.is_none());
+        assert!(!app.analyzing);
+        assert_eq!(app.selected_error, None);
+        assert_eq!(app.active_tab, RightTab::Errors);
+        assert!(app.job_counter > prev_job_id);
+        assert_eq!(app.active_job_id.load(Ordering::Relaxed), app.job_counter);
     }
 }

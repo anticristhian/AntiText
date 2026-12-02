@@ -6,12 +6,12 @@
 
 Escolha uma das opções abaixo para baixar direto:
 
-1. **Instalador padrão para Windows (recomendado):** [**Baixar AntiText-Setup-1.1.0.exe**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-Setup-1.1.0.exe)
+1. **Instalador padrão para Windows (recomendado):** [**Baixar AntiText-Setup-1.1.1.exe**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-Setup-1.1.1.exe)
    - Execute o instalador e siga o assistente em português.
    - Cria atalho no Menu Iniciar e (opcionalmente) na Área de Trabalho.
    - Adiciona a opção **"Revisar ortografia com AntiText"** ao menu de contexto (botão direito) de imagens no Explorador de Arquivos do Windows.
    - Inclui desinstalador padrão em *Configurações > Aplicativos*.
-2. **Versão Portátil (sem instalação):** [**Baixar AntiText-1.1.0-Windows-x64-Portable.zip**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-1.1.0-Windows-x64-Portable.zip)
+2. **Versão Portátil (sem instalação):** [**Baixar AntiText-1.1.1-Windows-x64-Portable.zip**](https://github.com/anticristhian/AntiText/releases/latest/download/AntiText-1.1.1-Windows-x64-Portable.zip)
    - Extraia em qualquer pasta e abra `AntiText.exe`.
 
 *(Você também pode acessar a página [**Releases**](https://github.com/anticristhian/AntiText/releases) no menu lateral direito do repositório e rolar até a seção **Assets** da versão mais recente.)*
@@ -26,7 +26,7 @@ Escolha uma das opções abaixo para baixar direto:
 - **Interface amigável:**
   - Arraste e solte imagens direto na janela, abra pelo botão (`Ctrl+O`) ou cole um print (`Ctrl+V`).
   - Zoom e movimentação suaves no visualizador, com caixas vermelhas numeradas clicáveis.
-  - Sugestões clicáveis para copiar, **Ignorar**, **+ Dicionário** (*Meu Dicionário* salvo em `%APPDATA%\AntiText\user_dictionary.txt`), aba **Texto Extraído** e botão **Salvar Marcada** para exportar a imagem com os apontamentos.
+  - Sugestões clicáveis para copiar, **Ignorar**, **+ Dicionário** (*Meu Dicionário* salvo em `%APPDATA%\AntiText\user_dictionary.txt`), aba **Texto Extraído** e botão **Limpar** para iniciar uma nova avaliação.
 - **Notificação e atualização automática:** verifica novas versões no GitHub Releases ao abrir o app, exibe aviso quando há atualização disponível e permite baixar/instalar em um clique ou habilitar a **Atualização automática** em **Atualizações**.
 
 ## Privacidade
