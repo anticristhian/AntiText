@@ -9,6 +9,7 @@ use imageproc::drawing::draw_text_mut;
 use antitext::analyzer::{ImageSpellAnalyzer, export_annotated_image};
 use antitext::models::resolve_assets_dir;
 use antitext::preprocess::normalize_dynamic_image;
+use antitext::spellcheck::SpellLanguage;
 
 fn shared_analyzer() -> &'static ImageSpellAnalyzer {
     static ANALYZER: OnceLock<ImageSpellAnalyzer> = OnceLock::new();
@@ -395,6 +396,112 @@ fn test_08_diagonal_and_upside_down_text() {
             !found.contains_key(clean_word),
             "Unexpected false positive for clean rotated word '{clean_word}': {:?}",
             found.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn test_09_english_and_bilingual_posters() {
+    let tmp_dict = std::env::temp_dir().join("antitext_rust_test_en_user_dict.txt");
+    let _ = std::fs::remove_file(&tmp_dict);
+    let analyzer = ImageSpellAnalyzer::load(&resolve_assets_dir(), Some(tmp_dict))
+        .expect("Failed to load analyzer");
+
+    // 1) Clean English poster in EN-US mode -> 0 errors
+    analyzer.spellchecker.set_language(SpellLanguage::EnUs);
+    let clean_en = render_rgb_poster(
+        &[
+            ("SPECIAL OFFER AVAILABLE TODAY", 46.0, true),
+            ("Free delivery across the country until tomorrow!", 34.0, false),
+            ("Open daily from 9 am to 6 pm", 34.0, false),
+        ],
+        1200,
+        420,
+    );
+    let res_clean = analyzer
+        .analyze_rgb(&clean_en, |_, _| {})
+        .expect("analyze clean EN failed");
+    assert!(!res_clean.regions.is_empty());
+    assert!(
+        res_clean.errors.is_empty(),
+        "Unexpected false positives on clean English poster: {:?}\nExtracted:\n{}",
+        res_clean.errors,
+        res_clean.extracted_text
+    );
+
+    // 2) English poster with spelling errors in EN-US mode
+    let typo_en = render_rgb_poster(
+        &[
+            ("SPECIAL OFFER AVAILBLE TODAY", 46.0, true),
+            ("You will recieve a seperate confirmation", 34.0, false),
+        ],
+        1200,
+        320,
+    );
+    let res_typo = analyzer
+        .analyze_rgb(&typo_en, |_, _| {})
+        .expect("analyze typo EN failed");
+    let found_en: HashMap<String, _> = res_typo
+        .errors
+        .iter()
+        .map(|e| (e.word.to_lowercase(), e))
+        .collect();
+    for (bad, good) in [
+        ("availble", "available"),
+        ("recieve", "receive"),
+        ("seperate", "separate"),
+    ] {
+        let err = found_en.get(bad).unwrap_or_else(|| {
+            panic!(
+                "Expected EN typo '{bad}' to be flagged. Got {:?}\nExtracted:\n{}",
+                found_en.keys().collect::<Vec<_>>(),
+                res_typo.extracted_text
+            )
+        });
+        assert!(
+            err.suggestions.iter().any(|s| s.to_lowercase() == good),
+            "Expected '{good}' in suggestions for '{bad}', got {:?}",
+            err.suggestions
+        );
+    }
+
+    // 3) Bilingual poster in Both (PT-BR + EN-US) mode
+    analyzer.spellchecker.set_language(SpellLanguage::Both);
+    let bilingual = render_rgb_poster(
+        &[
+            ("Entrega grátis e free delivery today", 36.0, false),
+            ("Promocao especial: you will recieve a gift", 36.0, false),
+        ],
+        1200,
+        320,
+    );
+    let res_bi = analyzer
+        .analyze_rgb(&bilingual, |_, _| {})
+        .expect("analyze bilingual failed");
+    let found_bi: HashMap<String, _> = res_bi
+        .errors
+        .iter()
+        .map(|e| (e.word.to_lowercase(), e))
+        .collect();
+    for (bad, good) in [("promocao", "promoção"), ("recieve", "receive")] {
+        let err = found_bi.get(bad).unwrap_or_else(|| {
+            panic!(
+                "Expected bilingual typo '{bad}' to be flagged. Got {:?}\nExtracted:\n{}",
+                found_bi.keys().collect::<Vec<_>>(),
+                res_bi.extracted_text
+            )
+        });
+        assert!(
+            err.suggestions.iter().any(|s| s.to_lowercase() == good),
+            "Expected '{good}' in suggestions for '{bad}', got {:?}",
+            err.suggestions
+        );
+    }
+    for clean in ["entrega", "grátis", "free", "delivery", "today", "especial", "gift"] {
+        assert!(
+            !found_bi.contains_key(clean),
+            "Unexpected false positive for '{clean}' in bilingual mode: {:?}",
+            found_bi.keys().collect::<Vec<_>>()
         );
     }
 }

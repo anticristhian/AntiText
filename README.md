@@ -1,6 +1,6 @@
 # AntiText
 
-**AntiText** é um aplicativo desktop nativo para Windows (escrito em **Rust**) que identifica textos em imagens com alta precisão e aponta erros de ortografia e acentuação em **Português (pt-BR)** — funcionando **100% offline**, gratuito e sem limites de uso.
+**AntiText** é um aplicativo desktop nativo para Windows (escrito em **Rust**) que identifica textos em imagens com alta precisão e aponta erros de ortografia e acentuação em **Português (pt-BR)** e **Inglês (en-US)** — funcionando **100% offline**, gratuito e sem limites de uso.
 
 ## Download e Instalação (Windows 64-bit)
 
@@ -21,7 +21,7 @@ Escolha uma das opções abaixo para baixar direto:
 ## Recursos
 
 - **Reconhecimento de texto de alta precisão (`PP-OCRv6` + `latin_PP-OCRv5`):** lê cartazes, banners, artes gráficas, prints, PNGs transparentes (texto claro ou escuro) e textos verticais, diagonais, invertidos ou em qualquer orientação.
-- **Corretor ortográfico estrito em Português (`pt-BR`):** baseado no dicionário oficial LibreOffice **VERO**, com sugestões instantâneas de acentuação e ortografia.
+- **Corretor ortográfico em Português (`pt-BR`) e Inglês (`en-US`):** baseado nos dicionários oficiais LibreOffice (**VERO** e **Hunspell en-US**), com seletor na barra superior para revisar em **PT-BR**, **EN-US** ou **PT-BR + EN-US** (artes bilíngues), além da opção `--lang pt|en|both` na CLI.
 - **Zero falsos positivos por ruído:** recheca palavras suspeitas em recorte ampliado (2ª passada) e ignora automaticamente URLs, e-mails, `@perfis`, `#hashtags`, preços (`R$`), medidas (`500ml`, `100x200mm`), siglas técnicas e códigos.
 - **Interface amigável:**
   - Arraste e solte imagens direto na janela, abra pelo botão (`Ctrl+O`) ou cole um print (`Ctrl+V`).
@@ -48,6 +48,6 @@ cargo test --release --test pipeline_tests
 
 Distribuído sob a licença [MIT](LICENSE).
 
-- Dicionário Português (Brasil): **VERO — Verificador Ortográfico Livre** (LibreOffice Dictionaries).
+- Dicionários: **VERO — Verificador Ortográfico Livre** (`pt_BR`) e **Hunspell `en_US`** (LibreOffice Dictionaries).
 - Modelos de OCR: **PaddleOCR / RapidOCR** (`PP-OCRv6_det_small`, `ch_ppocr_mobile_v2.0_cls_mobile`, `latin_PP-OCRv5_rec_mobile`) executados via **ONNX Runtime** (`ort`).
 - Interface gráfica: **`eframe` / `egui`** e **`spellbook`**.

@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use antitext::analyzer::{ImageSpellAnalyzer, export_annotated_image};
 use antitext::models::resolve_assets_dir;
+use antitext::spellcheck::SpellLanguage;
 
 fn is_supported_image(path: &Path) -> bool {
     path.is_file()
@@ -59,6 +60,7 @@ fn print_usage() {
     eprintln!(
         "Uso: antitext_cli [OPCOES] <caminho-da-imagem-ou-pasta>\n\
          Opções:\n  \
+           -l, --lang <idioma>   Idioma de verificação: pt (padrão), en, both\n  \
            -r, --recursive       Procurar imagens em subpastas\n  \
            --json                Saída estruturada em JSON\n  \
            --exit-code           Retornar código 2 se houver erros ortográficos\n  \
@@ -103,6 +105,7 @@ fn build_export_path(
 }
 
 fn main() -> Result<()> {
+    let mut language = SpellLanguage::PtBr;
     let mut recursive = false;
     let mut json_output = false;
     let mut exit_code_on_errors = false;
@@ -116,6 +119,17 @@ fn main() -> Result<()> {
             "-h" | "--help" => {
                 print_usage();
                 return Ok(());
+            }
+            "-l" | "--lang" => {
+                let Some(val) = args.next() else {
+                    eprintln!("Erro: --lang exige um valor (pt, en ou both).");
+                    std::process::exit(1);
+                };
+                let Some(parsed) = SpellLanguage::parse_cli(&val) else {
+                    eprintln!("Erro: idioma inválido '{val}'. Use: pt, en ou both.");
+                    std::process::exit(1);
+                };
+                language = parsed;
             }
             "-r" | "--recursive" => recursive = true,
             "--json" => json_output = true,
@@ -164,6 +178,7 @@ fn main() -> Result<()> {
         let _ = std::fs::remove_file(p);
     }
     let analyzer = ImageSpellAnalyzer::load(&assets_dir, user_dict_override.clone())?;
+    analyzer.spellchecker.set_language(language);
 
     let mut paths = Vec::new();
     let root_dir = if target.is_dir() {

@@ -1,12 +1,72 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
 use directories::BaseDirs;
 use regex::Regex;
 use spellbook::Dictionary;
 use unicode_normalization::UnicodeNormalization;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpellLanguage {
+    #[default]
+    PtBr,
+    EnUs,
+    Both,
+}
+
+impl SpellLanguage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PtBr => "PT-BR",
+            Self::EnUs => "EN-US",
+            Self::Both => "PT-BR + EN-US",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::PtBr => "português",
+            Self::EnUs => "inglês",
+            Self::Both => "português e inglês",
+        }
+    }
+
+    pub fn includes_pt(self) -> bool {
+        matches!(self, Self::PtBr | Self::Both)
+    }
+
+    pub fn includes_en(self) -> bool {
+        matches!(self, Self::EnUs | Self::Both)
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "pt" | "pt-br" | "pt_br" | "ptbr" | "portugues" | "português" => Some(Self::PtBr),
+            "en" | "en-us" | "en_us" | "enus" | "english" | "ingles" | "inglês" => Some(Self::EnUs),
+            "both" | "ambos" | "pt+en" | "en+pt" | "all" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::PtBr => 0,
+            Self::EnUs => 1,
+            Self::Both => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::EnUs,
+            2 => Self::Both,
+            _ => Self::PtBr,
+        }
+    }
+}
 
 pub fn strip_accents(text: &str) -> String {
     text.nfd()
@@ -145,8 +205,9 @@ fn is_element_symbol(sym: &str) -> bool {
     )
 }
 
-fn is_one_char_pt_word(lower: &str) -> bool {
-    matches!(lower, "a" | "e" | "o" | "à" | "é")
+fn is_one_char_word(lower: &str, lang: SpellLanguage) -> bool {
+    (lang.includes_pt() && matches!(lower, "a" | "e" | "o" | "à" | "é"))
+        || (lang.includes_en() && matches!(lower, "a" | "i"))
 }
 
 pub fn get_user_dictionary_path() -> PathBuf {
@@ -299,8 +360,11 @@ fn damerau_or_ocr_close(a: &str, b: &str) -> bool {
 
 pub struct PortugueseSpellChecker {
     dict: Dictionary,
+    en_dict: Dictionary,
+    language: AtomicU8,
     accent_index: HashMap<String, Vec<String>>,
     extra_words: HashSet<String>,
+    extra_en_words: HashSet<String>,
     user_dict_path: PathBuf,
     user_words: Mutex<HashSet<String>>,
     lookup_cache: Mutex<HashMap<String, bool>>,
@@ -316,6 +380,9 @@ impl PortugueseSpellChecker {
         let aff_path = dic_dir.join("pt_BR.aff");
         let dic_path = dic_dir.join("pt_BR.dic");
         let extra_path = dic_dir.join("extra_pt_br.txt");
+        let en_aff_path = dic_dir.join("en_US.aff");
+        let en_dic_path = dic_dir.join("en_US.dic");
+        let extra_en_path = dic_dir.join("extra_en_us.txt");
 
         let aff_raw = std::fs::read_to_string(&aff_path)
             .with_context(|| format!("Falha ao ler {}", aff_path.display()))?;
@@ -327,6 +394,17 @@ impl PortugueseSpellChecker {
 
         let dict = Dictionary::new(aff, dic)
             .map_err(|e| anyhow::anyhow!("Falha ao carregar dicionário VERO: {e}"))?;
+
+        let en_aff_raw = std::fs::read_to_string(&en_aff_path)
+            .with_context(|| format!("Falha ao ler {}", en_aff_path.display()))?;
+        let en_dic_raw = std::fs::read_to_string(&en_dic_path)
+            .with_context(|| format!("Falha ao ler {}", en_dic_path.display()))?;
+
+        let en_aff = en_aff_raw.trim_start_matches('\u{feff}');
+        let en_dic = en_dic_raw.trim_start_matches('\u{feff}');
+
+        let en_dict = Dictionary::new(en_aff, en_dic)
+            .map_err(|e| anyhow::anyhow!("Falha ao carregar dicionário EN-US: {e}"))?;
 
         let mut accent_index: HashMap<String, Vec<String>> = HashMap::new();
         for (idx, line) in dic.lines().enumerate() {
@@ -359,6 +437,18 @@ impl PortugueseSpellChecker {
             }
         }
 
+        let mut extra_en_words = HashSet::new();
+        if extra_en_path.exists()
+            && let Ok(extra_en_raw) = std::fs::read_to_string(&extra_en_path)
+        {
+            for line in extra_en_raw.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    extra_en_words.insert(normalize_apostrophes(t).to_lowercase());
+                }
+            }
+        }
+
         let resolved_user_path = user_dict_path.unwrap_or_else(get_user_dictionary_path);
         let mut user_words = HashSet::new();
         if resolved_user_path.exists()
@@ -381,7 +471,7 @@ impl PortugueseSpellChecker {
             Regex::new(r"(?:R|US)\$\s*\d+(?:[.,]\d+)?")?,
             Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*[x×]\s*\d+(?:[.,]\d+)?(?:\s*(?:mm|cm|m|px))?\b")?,
             Regex::new(r"(?i)\b\d+\s*h(?:\d{1,2})?\b")?,
-            Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:ml|cl|dl|l|mg|g|kg|mm|cm|m|km|kb|mb|gb|tb|x|k|%|º|ª|°)\b")?,
+            Regex::new(r"(?i)\b\d+(?:[.,]\d+)?\s*(?:ml|cl|dl|l|mg|g|kg|mm|cm|m|km|kb|mb|gb|tb|oz|lb|lbs|ft|mi|mph|am|pm|x|k|%|º|ª|°)\b")?,
             Regex::new(r"\b[A-Z]{2,4}-\d[\w-]*\b")?,
         ];
 
@@ -390,8 +480,11 @@ impl PortugueseSpellChecker {
 
         Ok(Self {
             dict,
+            en_dict,
+            language: AtomicU8::new(SpellLanguage::PtBr.to_u8()),
             accent_index,
             extra_words,
+            extra_en_words,
             user_dict_path: resolved_user_path,
             user_words: Mutex::new(user_words),
             lookup_cache: Mutex::new(HashMap::new()),
@@ -400,6 +493,27 @@ impl PortugueseSpellChecker {
             word_re,
             roman_re,
         })
+    }
+
+    pub fn language(&self) -> SpellLanguage {
+        SpellLanguage::from_u8(self.language.load(Ordering::Relaxed))
+    }
+
+    pub fn set_language(&self, lang: SpellLanguage) {
+        let prev = self.language.swap(lang.to_u8(), Ordering::Relaxed);
+        if prev != lang.to_u8() {
+            if let Ok(mut cache) = self.lookup_cache.lock() {
+                cache.clear();
+            }
+            if let Ok(mut sc) = self.suggest_cache.lock() {
+                sc.clear();
+            }
+        }
+    }
+
+    fn check_active_dicts(&self, word: &str, lang: SpellLanguage) -> bool {
+        (lang.includes_pt() && self.dict.check(word))
+            || (lang.includes_en() && self.en_dict.check(word))
     }
 
     pub fn get_user_words(&self) -> Vec<String> {
@@ -569,6 +683,7 @@ impl PortugueseSpellChecker {
         if word.is_empty() {
             return true;
         }
+        let lang = self.language();
         let norm = normalize_apostrophes(word);
         let key = norm.as_str();
 
@@ -579,7 +694,8 @@ impl PortugueseSpellChecker {
         }
 
         let lower = key.to_lowercase();
-        let mut valid = self.extra_words.contains(&lower);
+        let mut valid = (lang.includes_pt() && self.extra_words.contains(&lower))
+            || (lang.includes_en() && self.extra_en_words.contains(&lower));
         if !valid
             && let Ok(guard) = self.user_words.lock()
             && guard.contains(&lower)
@@ -588,7 +704,7 @@ impl PortugueseSpellChecker {
         }
 
         if !valid {
-            if self.dict.check(key) {
+            if self.check_active_dicts(key, lang) {
                 valid = true;
             } else {
                 let is_upper = key.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
@@ -598,7 +714,8 @@ impl PortugueseSpellChecker {
                         && ch.all(|c| !c.is_alphabetic() || c.is_lowercase())
                 };
                 if (is_upper || is_title)
-                    && (self.dict.check(&lower) || self.dict.check(&capitalize_first(key)))
+                    && (self.check_active_dicts(&lower, lang)
+                        || self.check_active_dicts(&capitalize_first(key), lang))
                 {
                     valid = true;
                 }
@@ -620,7 +737,7 @@ impl PortugueseSpellChecker {
             return false;
         }
         if count == 1 {
-            return is_one_char_pt_word(&tok.to_lowercase());
+            return is_one_char_word(&tok.to_lowercase(), self.language());
         }
         self.is_valid(tok)
     }
@@ -633,7 +750,7 @@ impl PortugueseSpellChecker {
         parts.iter().all(|p| self.is_valid_split_token(p))
     }
 
-    fn find_two_word_splits(&self, word_lower: &str) -> Vec<String> {
+    fn find_two_word_splits(&self, word_lower: &str, lang: SpellLanguage) -> Vec<String> {
         let chars: Vec<char> = word_lower.chars().collect();
         if chars.len() < 4 || chars.len() > 28 {
             return Vec::new();
@@ -646,17 +763,17 @@ impl PortugueseSpellChecker {
             let right: String = chars[split..].iter().collect();
 
             let left_ok = if left_len == 1 {
-                is_one_char_pt_word(&left) && right_len >= 4
+                is_one_char_word(&left, lang) && right_len >= 4
             } else {
-                self.dict.check(&left)
+                self.check_active_dicts(&left, lang)
             };
             if !left_ok {
                 continue;
             }
             let right_ok = if right_len == 1 {
-                is_one_char_pt_word(&right) && left_len >= 4
+                is_one_char_word(&right, lang) && left_len >= 4
             } else {
-                self.dict.check(&right)
+                self.check_active_dicts(&right, lang)
             };
             if right_ok {
                 out.push(format!("{left} {right}"));
@@ -714,6 +831,7 @@ impl PortugueseSpellChecker {
     }
 
     pub fn suggest(&self, word: &str, limit: usize) -> Vec<String> {
+        let lang = self.language();
         let norm_word = normalize_apostrophes(word);
         let word = norm_word.as_str();
         if let Ok(sc) = self.suggest_cache.lock()
@@ -728,28 +846,30 @@ impl PortugueseSpellChecker {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Some(stems) = self.accent_index.get(&stripped) {
-            for stem in stems {
-                if self.dict.check(stem) || self.dict.check(&stem.to_lowercase()) {
-                    push_suggestion(&mut candidates, &mut seen, stem, word, &lower);
-                }
-                if candidates.len() >= limit {
-                    break;
+        if lang.includes_pt() {
+            if let Some(stems) = self.accent_index.get(&stripped) {
+                for stem in stems {
+                    if self.dict.check(stem) || self.dict.check(&stem.to_lowercase()) {
+                        push_suggestion(&mut candidates, &mut seen, stem, word, &lower);
+                    }
+                    if candidates.len() >= limit {
+                        break;
+                    }
                 }
             }
-        }
 
-        if candidates.len() < limit {
-            for cand in self.diacritic_candidates(&stripped) {
-                push_suggestion(&mut candidates, &mut seen, &cand, word, &lower);
-                if candidates.len() >= limit {
-                    break;
+            if candidates.len() < limit {
+                for cand in self.diacritic_candidates(&stripped) {
+                    push_suggestion(&mut candidates, &mut seen, &cand, word, &lower);
+                    if candidates.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
 
         if candidates.is_empty() {
-            for split in self.find_two_word_splits(&lower) {
+            for split in self.find_two_word_splits(&lower, lang) {
                 push_suggestion(&mut candidates, &mut seen, &split, word, &lower);
                 if candidates.len() >= limit {
                     break;
@@ -759,7 +879,25 @@ impl PortugueseSpellChecker {
             let is_all_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
             let query = if is_all_upper { lower.as_str() } else { word };
             let mut raw_sug = Vec::new();
-            self.dict.suggest(query, &mut raw_sug);
+            if lang.includes_pt() {
+                self.dict.suggest(query, &mut raw_sug);
+            }
+            if lang.includes_en() {
+                let mut en_sug = Vec::new();
+                self.en_dict.suggest(query, &mut en_sug);
+                raw_sug.extend(en_sug);
+            }
+            if lang == SpellLanguage::Both {
+                let stripped_orig = strip_accents(&lower);
+                raw_sug.sort_by_key(|s| {
+                    let sl = s.to_lowercase();
+                    (
+                        levenshtein(&strip_accents(&sl), &stripped_orig),
+                        levenshtein(&sl, &lower),
+                    )
+                });
+            }
+
             let mut fallback_spaced = Vec::new();
             for s in raw_sug {
                 if s.contains(' ') {
@@ -776,7 +914,24 @@ impl PortugueseSpellChecker {
 
             if candidates.is_empty() && query != lower {
                 let mut raw_sug_low = Vec::new();
-                self.dict.suggest(&lower, &mut raw_sug_low);
+                if lang.includes_pt() {
+                    self.dict.suggest(&lower, &mut raw_sug_low);
+                }
+                if lang.includes_en() {
+                    let mut en_sug_low = Vec::new();
+                    self.en_dict.suggest(&lower, &mut en_sug_low);
+                    raw_sug_low.extend(en_sug_low);
+                }
+                if lang == SpellLanguage::Both {
+                    let stripped_orig = strip_accents(&lower);
+                    raw_sug_low.sort_by_key(|s| {
+                        let sl = s.to_lowercase();
+                        (
+                            levenshtein(&strip_accents(&sl), &stripped_orig),
+                            levenshtein(&sl, &lower),
+                        )
+                    });
+                }
                 for s in raw_sug_low {
                     if s.contains(' ') {
                         if self.valid_spaced_suggestion(&s) {
@@ -791,8 +946,8 @@ impl PortugueseSpellChecker {
                 }
             }
 
-            // Try 1-diacritic substitutions + Hunspell suggest for double errors (e.g. "impresindivel" -> "imprescindível")
-            if candidates.is_empty() && lower.chars().count() <= 22 {
+            // Try 1-diacritic substitutions + Hunspell suggest for double errors in PT-BR (e.g. "impresindivel" -> "imprescindível")
+            if lang.includes_pt() && candidates.is_empty() && lower.chars().count() <= 22 {
                 let chars: Vec<char> = lower.chars().collect();
                 let mut pool: Vec<String> = Vec::new();
                 let mut pool_seen: HashSet<String> = HashSet::new();
@@ -903,6 +1058,7 @@ impl PortugueseSpellChecker {
             return 0.0;
         }
 
+        let lang = self.language();
         let mut valid = 0usize;
         let mut near_pt = 0usize;
         let mut invalid = 0usize;
@@ -910,9 +1066,10 @@ impl PortugueseSpellChecker {
         for (word, _, _) in &cands {
             if self.is_valid(word) {
                 valid += 1;
-            } else if self
-                .accent_index
-                .contains_key(&strip_accents(&word.to_lowercase()))
+            } else if lang.includes_pt()
+                && self
+                    .accent_index
+                    .contains_key(&strip_accents(&word.to_lowercase()))
             {
                 near_pt += 1;
             } else {
@@ -1052,5 +1209,47 @@ mod tests {
 
         assert!(sc.orientation_plausibility("Condições válidas até amanhã") > 0.3);
         assert!(sc.orientation_plausibility("qwertz xkpqw vbnmz") < 0.0);
+    }
+
+    #[test]
+    fn test_english_and_bilingual_modes() {
+        assert_eq!(SpellLanguage::parse_cli("pt"), Some(SpellLanguage::PtBr));
+        assert_eq!(SpellLanguage::parse_cli("en-US"), Some(SpellLanguage::EnUs));
+        assert_eq!(SpellLanguage::parse_cli("both"), Some(SpellLanguage::Both));
+        assert_eq!(SpellLanguage::parse_cli("fr"), None);
+
+        let tmp = std::env::temp_dir().join("antitext_spellcheck_en_unit_dict.txt");
+        let _ = std::fs::remove_file(&tmp);
+        let sc = PortugueseSpellChecker::load(&resolve_assets_dir(), Some(tmp))
+            .expect("Failed to load spellchecker");
+
+        // EN-US mode
+        sc.set_language(SpellLanguage::EnUs);
+        assert!(sc.is_valid("available"));
+        assert!(sc.is_valid("delivery"));
+        assert!(sc.is_valid("don't"));
+        assert!(sc.is_valid("WhatsApp"));
+        assert!(!sc.is_valid("availble"));
+        assert!(!sc.is_valid("recieve"));
+        assert!(!sc.is_valid("promoção"));
+
+        let rec_sug = sc.suggest("recieve", 5);
+        assert!(rec_sug.iter().any(|s| s == "receive"), "got {rec_sug:?}");
+        let sep_sug = sc.suggest("seperate", 5);
+        assert!(sep_sug.iter().any(|s| s == "separate"), "got {sep_sug:?}");
+
+        // Bilingual (PT-BR + EN-US) mode
+        sc.set_language(SpellLanguage::Both);
+        assert!(sc.is_valid("promoção"));
+        assert!(sc.is_valid("available"));
+        assert!(sc.is_valid("entrega"));
+        assert!(sc.is_valid("delivery"));
+        assert!(!sc.is_valid("promocao"));
+        assert!(!sc.is_valid("recieve"));
+
+        let pt_sug = sc.suggest("promocao", 5);
+        assert!(pt_sug.iter().any(|s| s == "promoção"), "got {pt_sug:?}");
+        let en_sug = sc.suggest("recieve", 5);
+        assert!(en_sug.iter().any(|s| s == "receive"), "got {en_sug:?}");
     }
 }

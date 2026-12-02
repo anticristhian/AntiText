@@ -17,6 +17,7 @@ use crate::models::{
     AnalysisResult, BBox, expand_quad, point_in_quad, quad_dist, quad_is_tilted, resolve_assets_dir,
 };
 use crate::preprocess::{load_image_rgb, normalize_dynamic_image};
+use crate::spellcheck::SpellLanguage;
 
 const SUPPORTED_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
 const MAX_DISPLAY_TEXTURE_DIM: u32 = 4096;
@@ -74,6 +75,7 @@ pub struct AntiTextApp {
     show_all_regions: bool,
 
     // Right panel & dictionary modal
+    language: SpellLanguage,
     active_tab: RightTab,
     copied_chip: Option<(usize, String, Instant)>,
     copied_all_until: Option<Instant>,
@@ -129,7 +131,7 @@ impl AntiTextApp {
             exporting: false,
             progress_pct: 0.0,
             progress_msg: String::new(),
-            status_footer: "Carregando motor de alta precisão e dicionário PT-BR...".to_string(),
+            status_footer: "Carregando motor de alta precisão e dicionários PT-BR / EN-US...".to_string(),
             job_counter: 0,
             active_job_id: Arc::new(AtomicU64::new(0)),
             pending_after_warmup,
@@ -139,6 +141,7 @@ impl AntiTextApp {
             selected_error: None,
             scroll_to_error: None,
             show_all_regions: false,
+            language: SpellLanguage::PtBr,
             active_tab: RightTab::Errors,
             copied_chip: None,
             copied_all_until: None,
@@ -179,10 +182,11 @@ impl AntiTextApp {
             match ev {
                 WorkerEvent::WarmupDone(res) => match res {
                     Ok(analyzer) => {
+                        analyzer.spellchecker.set_language(self.language);
                         self.analyzer = Some(analyzer);
                         self.refresh_dict_cache();
                         self.status_footer =
-                            "Motor de alta precisão e dicionário PT-BR prontos.".to_string();
+                            "Motor de alta precisão e dicionários PT-BR / EN-US prontos.".to_string();
                         if let Some(pending) = self.pending_after_warmup.take() {
                             match pending {
                                 PendingSource::Path(p) => self.load_and_analyze_path(ctx, p),
@@ -711,6 +715,49 @@ impl AntiTextApp {
                     }
 
                     ui.separator();
+                    let prev_lang = self.language;
+                    egui::ComboBox::from_id_salt("spell_language")
+                        .selected_text(self.language.label())
+                        .width(108.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.language,
+                                SpellLanguage::PtBr,
+                                SpellLanguage::PtBr.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.language,
+                                SpellLanguage::EnUs,
+                                SpellLanguage::EnUs.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.language,
+                                SpellLanguage::Both,
+                                SpellLanguage::Both.label(),
+                            );
+                        })
+                        .response
+                        .on_hover_text("Idioma da verificação ortográfica");
+
+                    if self.language != prev_lang {
+                        if let Some(analyzer) = &self.analyzer {
+                            analyzer.spellchecker.set_language(self.language);
+                        }
+                        if self.result.as_ref().is_some_and(|r| !r.regions.is_empty())
+                            && self.current_rgb.is_some()
+                        {
+                            self.start_recheck(&ctx);
+                        } else if self.current_rgb.is_some() && self.analyzer.is_some() {
+                            self.start_analysis(&ctx);
+                        } else {
+                            self.status_footer = format!(
+                                "Idioma de revisão definido para {}.",
+                                self.language.label()
+                            );
+                        }
+                    }
+
+                    ui.separator();
                     ui.checkbox(&mut self.show_all_regions, "Mostrar textos")
                         .on_hover_text("Exibir contorno azul em todos os textos identificados");
 
@@ -845,8 +892,10 @@ impl AntiTextApp {
                 Color32::from_rgb(226, 232, 240),
                 Color32::from_rgb(15, 23, 42),
                 "Pronto para revisar".to_string(),
-                "Abra, arraste ou cole (Ctrl+V) uma imagem para verificar a ortografia em português."
-                    .to_string(),
+                format!(
+                    "Abra, arraste ou cole (Ctrl+V) uma imagem para verificar a ortografia em {}.",
+                    self.language.description()
+                ),
             )
         };
 
@@ -937,13 +986,16 @@ impl AntiTextApp {
             let (title, desc, color) = if res.regions.is_empty() {
                 (
                     "Nenhum texto detectado",
-                    "Nenhuma palavra legível foi encontrada nesta imagem.",
+                    "Nenhuma palavra legível foi encontrada nesta imagem.".to_string(),
                     Color32::from_rgb(51, 65, 85),
                 )
             } else {
                 (
                     "Tudo certo com a ortografia!",
-                    "Todas as palavras identificadas na imagem estão corretas em português.",
+                    format!(
+                        "Todas as palavras identificadas na imagem estão corretas em {}.",
+                        self.language.description()
+                    ),
                     Color32::from_rgb(21, 128, 61),
                 )
             };
@@ -1946,6 +1998,7 @@ mod tests {
             selected_error: None,
             scroll_to_error: None,
             show_all_regions: false,
+            language: SpellLanguage::PtBr,
             active_tab: RightTab::Errors,
             copied_chip: None,
             copied_all_until: None,
